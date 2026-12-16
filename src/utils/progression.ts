@@ -1,8 +1,7 @@
 /**
  * Pure Investigation Readiness & Contextual Progression Engine.
  * Inspects live case records without side effects to surface where an investigation
- * stands, what prerequisites are missing, and 1–3 context-aware next steps while
- * preserving full non-linear investigator freedom.
+ * stands and suggest 1–3 helpful next steps while preserving full non-linear freedom.
  */
 
 import type {
@@ -65,7 +64,6 @@ export function computeInvestigationProgression(
   const photoCount = ws.photos.length;
   const detCount = ws.detections.length;
   const unreviewedDets = ws.detections.filter((d) => d.disposition === "unreviewed").length;
-  const confirmedDets = ws.detections.filter((d) => d.disposition === "confirmed").length;
   const unpromotedConfirmedDets = ws.detections.filter(
     (d) => d.disposition === "confirmed" && !d.evidence_ref
   ).length;
@@ -95,109 +93,105 @@ export function computeInvestigationProgression(
 
   const latestAnalysis = ws.analysis.latest;
   const analysisCurrent = Boolean(latestAnalysis?.is_current_state);
-  const pendingAdvisory =
-    latestAnalysis?.advisory_findings.filter((f) => f.review_status === "pending").length ?? 0;
 
   const reportRevisions = ws.reports.flatMap((r) => r.revisions);
   const currentDossier = reportRevisions.some((r) => r.is_current_state);
 
-  // Stage 1: Scene Photography
+  // Stage 1: Scene Photos
   const photoStage: InvestigationStage = {
     id: "photography",
     index: "01",
-    label: "Scene Plates",
+    label: "Scene Photos",
     tab: "plates",
     status: photoCount > 0 ? "complete" : "not_started",
     summary:
       photoCount === 0
-        ? "No photographs ingested"
-        : `${photoCount} unmodified plate${photoCount === 1 ? "" : "s"} verified`,
+        ? "No photos added"
+        : `${photoCount} photo${photoCount === 1 ? "" : "s"}`,
   };
 
-  // Stage 2: Visual Detection & Confirmed Evidence
+  // Stage 2: Evidence
   let evidenceStatus: StageStatus = "not_started";
   let evidenceSummary = "No exhibits logged";
   let evidenceAttention: string | undefined;
   if (unreviewedDets > 0) {
     evidenceStatus = "attention";
-    evidenceSummary = `${evidenceCount} confirmed · ${unreviewedDets} unreviewed`;
+    evidenceSummary = `${evidenceCount} exhibit${evidenceCount === 1 ? "" : "s"} · ${unreviewedDets} to review`;
     evidenceAttention = `${unreviewedDets} to review`;
   } else if (unpromotedConfirmedDets > 0) {
     evidenceStatus = "in_progress";
-    evidenceSummary = `${unpromotedConfirmedDets} confirmed detection${unpromotedConfirmedDets === 1 ? "" : "s"} ready to promote`;
+    evidenceSummary = `${unpromotedConfirmedDets} item${unpromotedConfirmedDets === 1 ? "" : "s"} ready to add`;
   } else if (evidenceCount > 0) {
     evidenceStatus = "complete";
     evidenceSummary = `${evidenceCount} confirmed exhibit${evidenceCount === 1 ? "" : "s"}`;
   } else if (detCount > 0) {
     evidenceStatus = "in_progress";
-    evidenceSummary = `${detCount} detection${detCount === 1 ? "" : "s"} reviewed · 0 exhibits`;
+    evidenceSummary = `${detCount} reviewed · 0 exhibits`;
   }
   const evidenceStage: InvestigationStage = {
     id: "evidence",
     index: "02",
-    label: "Evidence Catalog",
+    label: "Evidence",
     tab: "plates",
     status: evidenceStatus,
     summary: evidenceSummary,
     attentionBadge: evidenceAttention,
     prerequisiteHint:
       photoCount === 0
-        ? "Upload a scene photo for visual detection, or log manual physical exhibits directly."
+        ? "Add a scene photo to detect items, or log physical exhibits directly."
         : undefined,
   };
 
-  // Stage 3: Spatial Reconstruction
+  // Stage 3: Floorplan
   let spatialStatus: StageStatus = "not_started";
-  let spatialSummary = "No reference plane";
+  let spatialSummary = "Not created";
   let spatialAttention: string | undefined;
   if (confirmedOnPlanePositions >= 2 && measurementCount > 0) {
     spatialStatus = "complete";
     spatialSummary = `${confirmedOnPlanePositions} mapped · ${measurementCount} distance${measurementCount === 1 ? "" : "s"}`;
   } else if (confirmedOnPlanePositions > 0) {
     spatialStatus = "in_progress";
-    spatialSummary = `${confirmedOnPlanePositions} exhibit${confirmedOnPlanePositions === 1 ? "" : "s"} projected`;
+    spatialSummary = `${confirmedOnPlanePositions} exhibit${confirmedOnPlanePositions === 1 ? "" : "s"} mapped`;
   } else if (confirmedCalCount > 0) {
     spatialStatus = "in_progress";
-    spatialSummary = `${confirmedCalCount} calibrated plane${confirmedCalCount === 1 ? "" : "s"} · awaiting exhibits`;
+    spatialSummary = "Floorplan created · no exhibits mapped";
   } else if (draftCalCount > 0) {
     spatialStatus = "attention";
-    spatialSummary = "Draft homography awaiting confirmation";
+    spatialSummary = "Draft floorplan awaiting confirmation";
     spatialAttention = "Draft";
   } else if (planeCount > 0) {
     spatialStatus = "in_progress";
-    spatialSummary = `${planeCount} plane${planeCount === 1 ? "" : "s"} defined · uncalibrated`;
+    spatialSummary = "Floorplan started";
   }
   const spatialStage: InvestigationStage = {
     id: "spatial",
     index: "03",
-    label: "Spatial Map",
+    label: "Floorplan",
     tab: "spatial",
     status: spatialStatus,
     summary: spatialSummary,
     attentionBadge: spatialAttention,
     prerequisiteHint:
-      photoCount === 0
-        ? "Requires at least one scene photograph before defining a floorplan."
-        : undefined,
+      photoCount === 0 ? "Add at least one scene photo first." : undefined,
   };
 
-  // Stage 4: Field Notes, Context Review & Chronology
+  // Stage 4: Notes & Timeline
   let chronoStatus: StageStatus = "not_started";
-  let chronoSummary = "No field notes yet";
+  let chronoSummary = "No notes yet";
   let chronoAttention: string | undefined;
   if (pendingCandidates > 0) {
     chronoStatus = "attention";
-    chronoSummary = `${noteCount} note${noteCount === 1 ? "" : "s"} · ${pendingCandidates} pending review`;
-    chronoAttention = `${pendingCandidates} pending`;
+    chronoSummary = `${noteCount} note${noteCount === 1 ? "" : "s"} · ${pendingCandidates} flagged`;
+    chronoAttention = `${pendingCandidates} flagged`;
   } else if (timelineCount > 0) {
     chronoStatus = "complete";
-    chronoSummary = `${noteCount} note${noteCount === 1 ? "" : "s"} · ${timelineCount} timeline event${timelineCount === 1 ? "" : "s"}`;
+    chronoSummary = `${noteCount} note${noteCount === 1 ? "" : "s"} · ${timelineCount} event${timelineCount === 1 ? "" : "s"}`;
   } else if (activeContextCount > 0 || noteCount > 0) {
     chronoStatus = "in_progress";
     chronoSummary =
       activeContextCount > 0
-        ? `${activeContextCount} confirmed fact${activeContextCount === 1 ? "" : "s"} · no dated events`
-        : `${noteCount} note${noteCount === 1 ? "" : "s"} · awaiting extraction`;
+        ? `${activeContextCount} fact${activeContextCount === 1 ? "" : "s"} · no dated events`
+        : `${noteCount} note${noteCount === 1 ? "" : "s"}`;
   }
   const chronoStage: InvestigationStage = {
     id: "chronology",
@@ -209,22 +203,22 @@ export function computeInvestigationProgression(
     attentionBadge: chronoAttention,
   };
 
-  // Stage 5: Case-Aware Investigative Assistant
+  // Stage 5: Assistant
   const agentMsgCount = ws.agent_messages?.length ?? 0;
   let analysisStatus: StageStatus = "not_started";
-  let analysisSummary = "Ready on demand";
+  let analysisSummary = "Ready";
   let analysisAttention: string | undefined;
   if (latestAnalysis && !analysisCurrent) {
     analysisStatus = "attention";
-    analysisSummary = "Records changed since last check";
+    analysisSummary = "Case updated since last review";
     analysisAttention = "Stale";
   } else if (agentMsgCount > 0) {
     analysisStatus = "complete";
     const turns = Math.ceil(agentMsgCount / 2);
-    analysisSummary = `${turns} inquiry exchange${turns === 1 ? "" : "s"} logged`;
+    analysisSummary = `${turns} question${turns === 1 ? "" : "s"} answered`;
   } else if (latestAnalysis) {
     analysisStatus = "complete";
-    analysisSummary = `Current · ${latestAnalysis.tier_a_flags.length} check(s)`;
+    analysisSummary = "Reviewed";
   }
   const analysisStage: InvestigationStage = {
     id: "consistency",
@@ -236,24 +230,24 @@ export function computeInvestigationProgression(
     attentionBadge: analysisAttention,
   };
 
-  // Stage 6: Dossier Publication
+  // Stage 6: Report
   let dossierStatus: StageStatus = "not_started";
-  let dossierSummary = "No revision published";
+  let dossierSummary = "No report generated";
   let dossierAttention: string | undefined;
   if (reportRevisions.length > 0) {
     if (currentDossier) {
       dossierStatus = "complete";
-      dossierSummary = `${reportRevisions.length} rev · matches current state`;
+      dossierSummary = `Version ${reportRevisions.length} · up to date`;
     } else {
       dossierStatus = "attention";
-      dossierSummary = `${reportRevisions.length} historical rev · case updated`;
+      dossierSummary = `Version ${reportRevisions.length} · case updated`;
       dossierAttention = "Outdated";
     }
   }
   const dossierStage: InvestigationStage = {
     id: "dossier",
     index: "06",
-    label: "Dossier PDF",
+    label: "Report",
     tab: "dossier",
     status: dossierStatus,
     summary: dossierSummary,
@@ -272,18 +266,18 @@ export function computeInvestigationProgression(
   const isBrandNewCase =
     photoCount === 0 && evidenceCount === 0 && noteCount === 0 && planeCount === 0;
 
-  // Build prioritized contextual next steps (1–3 crisp actions, never overwhelming)
+  // Build prioritized contextual next steps (keep clean & concise)
   const actions: RecommendedAction[] = [];
 
   if (photoCount === 0) {
     actions.push({
       id: "ingest-first-photo",
       priority: "primary",
-      stageLabel: "01 · Scene Documentation",
-      title: "Ingest your first scene photograph",
+      stageLabel: "Photos & Evidence",
+      title: "Add your first scene photograph",
       rationale:
-        "Unmodified PNG or JPEG plates are SHA-256 checksummed on ingest and unlock visual detection, exhibit crops, and planar floorplan mapping.",
-      ctaLabel: "Upload Scene Photograph",
+        "Upload a scene photo to identify items of interest and generate a 2D floorplan.",
+      ctaLabel: "Upload Photo",
       tab: "plates",
       actionCue: "upload-photo",
     });
@@ -293,11 +287,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "log-first-note",
       priority: photoCount === 0 ? "secondary" : "primary",
-      stageLabel: "04 · Field Documentation",
-      title: "Record initial field observations or witness statements",
+      stageLabel: "Notes & Timeline",
+      title: "Add field notes or witness statements",
       rationale:
-        "Versioned notes capture what happened at the scene and feed grounded context extraction and deterministic timeline reconstruction.",
-      ctaLabel: "Write Field Note",
+        "Saving a note automatically extracts involved people, key facts, and a chronological timeline.",
+      ctaLabel: "Write Note",
       tab: "chronology",
       actionCue: "new-note",
     });
@@ -307,11 +301,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "detect-or-mark",
       priority: "primary",
-      stageLabel: "02 · Visual Intelligence",
-      title: "Identify items of interest on your scene photograph",
+      stageLabel: "Photos & Evidence",
+      title: "Identify items on your scene photo",
       rationale:
-        "Run Roboflow SAM 3 concept segmentation to stage candidates automatically, or draw a visual region directly on the plate.",
-      ctaLabel: "Run SAM 3 or Mark Region",
+        "Run automatic object detection or draw boxes directly on the photo to catalog evidence.",
+      ctaLabel: "Detect Objects",
       tab: "plates",
       actionCue: "run-sam3",
     });
@@ -321,11 +315,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "review-detections",
       priority: "primary",
-      stageLabel: "02 · Human Review Required",
-      title: `Review ${unreviewedDets} unreviewed visual detection${unreviewedDets === 1 ? "" : "s"}`,
+      stageLabel: "Photos & Evidence",
+      title: `Review ${unreviewedDets} detected item${unreviewedDets === 1 ? "" : "s"}`,
       rationale:
-        "Machine detections stay quarantined outside evidence records and dossiers until you explicitly confirm or dismiss them with a rationale.",
-      ctaLabel: "Review Candidates",
+        "Add relevant detections to the evidence list or dismiss items that are not relevant.",
+      ctaLabel: "Review Items",
       tab: "plates",
       actionCue: null,
     });
@@ -333,11 +327,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "promote-confirmed",
       priority: "primary",
-      stageLabel: "02 · Evidence Catalog",
-      title: `Promote ${unpromotedConfirmedDets} confirmed detection${unpromotedConfirmedDets === 1 ? "" : "s"} to official exhibits`,
+      stageLabel: "Photos & Evidence",
+      title: `Add ${unpromotedConfirmedDets} confirmed item${unpromotedConfirmedDets === 1 ? "" : "s"} to evidence`,
       rationale:
-        "Promoting confirmed detections creates numbered evidence records (evidence.E1…) with exhibit crops ready for spatial placement.",
-      ctaLabel: "Promote to Evidence",
+        "Catalog confirmed detections as numbered exhibits so they can be mapped on the floorplan.",
+      ctaLabel: "Add to Evidence",
       tab: "plates",
       actionCue: null,
     });
@@ -347,11 +341,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "review-extractions",
       priority: "primary",
-      stageLabel: "04 · Context Authority Firewall",
-      title: `Review ${pendingCandidates} pending extracted claim${pendingCandidates === 1 ? "" : "s"}`,
+      stageLabel: "Notes & Timeline",
+      title: `Review ${pendingCandidates} flagged note item${pendingCandidates === 1 ? "" : "s"}`,
       rationale:
-        "Accept, correct, or reject extracted note statements so verified facts flow into confirmed context and the deterministic timeline.",
-      ctaLabel: "Review Extraction Queue",
+        "A few extracted items need a quick confirmation before joining the timeline.",
+      ctaLabel: "Review Flagged Items",
       tab: "chronology",
       actionCue: null,
     });
@@ -359,11 +353,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "extract-note-context",
       priority: "primary",
-      stageLabel: "04 · Chronology & Context",
-      title: "Extract structured context, people, and timeline from your notes",
+      stageLabel: "Notes & Timeline",
+      title: "Extract people and timeline from your notes",
       rationale:
-        "One-click holistic extraction automatically populates involved individuals, case context, and a unified chronological timeline while preserving verbatim provenance.",
-      ctaLabel: "Open Notes & Extract",
+        "Pull involved individuals, witness accounts, and timed events from your saved field notes.",
+      ctaLabel: "Open Notes & Timeline",
       tab: "chronology",
       actionCue: null,
     });
@@ -373,11 +367,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "define-plane",
       priority: evidenceCount > 0 ? "primary" : "secondary",
-      stageLabel: "03 · Spatial Reconstruction",
-      title: "Generate an automatic 2D floorplan from your scene photograph",
+      stageLabel: "Floorplan",
+      title: "Generate a 2D floorplan from your photo",
       rationale:
-        "Automatically detects the floor surface and projects confirmed floor-resting exhibits onto a clean 2D map, with optional metric scale.",
-      ctaLabel: "Generate 2D Map",
+        "Maps floor-level exhibits onto a top-down layout, with optional room dimensions for distances.",
+      ctaLabel: "Generate Floorplan",
       tab: "spatial",
       actionCue: null,
     });
@@ -385,28 +379,27 @@ export function computeInvestigationProgression(
     actions.push({
       id: "calibrate-plane",
       priority: "primary",
-      stageLabel: "03 · Spatial Calibration",
-      title:
-        draftCalCount > 0
-          ? "Confirm your draft planar calibration"
-          : "Generate or calibrate a 2D floorplan on your scene photograph",
+      stageLabel: "Floorplan",
+      title: "Finish setting up your 2D floorplan",
       rationale:
-        draftCalCount > 0
-          ? "Confirming archives an immutable orthorectified surface and unlocks evidence projection."
-          : "Use one-click automatic floorplan generation or fine-tune reference corners manually.",
-      ctaLabel: "Open Spatial Map",
+        "Generate or confirm the floor surface so exhibits can be positioned on the layout.",
+      ctaLabel: "Open Floorplan",
       tab: "spatial",
       actionCue: null,
     });
-  } else if (confirmedCalCount > 0 && evidenceCount > 0 && confirmedOnPlanePositions < Math.min(2, evidenceCount)) {
+  } else if (
+    confirmedCalCount > 0 &&
+    evidenceCount > 0 &&
+    confirmedOnPlanePositions < Math.min(2, evidenceCount)
+  ) {
     actions.push({
       id: "place-exhibits",
       priority: "primary",
-      stageLabel: "03 · Spatial Placement",
-      title: "Project confirmed exhibits onto the 2D floorplan",
+      stageLabel: "Floorplan",
+      title: "Update floorplan with your confirmed exhibits",
       rationale:
-        "Re-run automatic 2D mapping or place floor-resting exhibits manually to complete the room layout.",
-      ctaLabel: "Open Spatial Map",
+        "Regenerate the floorplan or adjust exhibit placements to reflect newly added evidence.",
+      ctaLabel: "Open Floorplan",
       tab: "spatial",
       actionCue: null,
     });
@@ -414,11 +407,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "measure-distance",
       priority: "secondary",
-      stageLabel: "03 · Spatial Metrology",
-      title: "Optionally add known room dimensions for metric measurements",
+      stageLabel: "Floorplan",
+      title: "Add room dimensions to estimate distances",
       rationale:
-        "Supply a known room width and length to unlock calibrated pairwise distances with 95% confidence bounds.",
-      ctaLabel: "Open Spatial Map",
+        "Enter the room's width and length to calculate estimated distances between exhibits.",
+      ctaLabel: "Open Floorplan",
       tab: "spatial",
       actionCue: null,
     });
@@ -430,10 +423,10 @@ export function computeInvestigationProgression(
     actions.push({
       id: "consult-assistant",
       priority: actions.length === 0 ? "primary" : "secondary",
-      stageLabel: "05 · Investigative Assistant",
-      title: "Query the case-aware investigative assistant",
+      stageLabel: "Assistant",
+      title: "Ask the Assistant about this case",
       rationale:
-        "Ask targeted questions about involved individuals, witness accounts, timeline reliability, or physical evidence grounded in live records.",
+        "Compare witness accounts, check timeline gaps, or review evidence across your case records.",
       ctaLabel: "Open Assistant",
       tab: "consistency",
       actionCue: null,
@@ -447,40 +440,38 @@ export function computeInvestigationProgression(
     actions.push({
       id: "publish-dossier",
       priority: actions.length === 0 ? "primary" : "secondary",
-      stageLabel: "06 · Dossier Publication",
+      stageLabel: "Report",
       title:
         reportRevisions.length === 0
-          ? "Generate your first immutable PDF investigation dossier"
-          : "Publish an updated dossier revision for current records",
+          ? "Generate your investigation report (PDF)"
+          : "Generate an updated PDF report",
       rationale:
-        "Produces a read-only, SHA-256 archived PDF dossier over confirmed records while honestly noting any sections still incomplete.",
-      ctaLabel: "Open Dossier Studio",
+        "Compiles your confirmed photos, exhibits, floorplan, and timeline into a clean PDF report.",
+      ctaLabel: "Open Report",
       tab: "dossier",
       actionCue: "generate-dossier",
     });
   }
 
-  // Keep top 3 actions so the investigator is never overwhelmed
   const recommendedActions = actions.slice(0, 3);
 
-  // Contextual headline
   let headline = "Investigation in progress";
-  let subline = `${completedCount} of ${stages.length} core documentation milestones populated. Work in any order—unfinished sections remain clearly marked.`;
+  let subline = "Work in any order — all changes save automatically.";
   if (isBrandNewCase) {
-    headline = "New case file opened — begin documenting the scene";
+    headline = "Case file ready";
     subline =
-      "Start by uploading unmodified scene photographs or recording initial field observations. Every step remains editable and non-linear.";
+      "Start by uploading a scene photo or adding field notes. You can work in any order.";
   } else if (completedCount === stages.length) {
-    headline = "All core investigation modules populated and current";
+    headline = "Case documentation up to date";
     subline =
-      "You can add new photographs, revise field notes, repeat analytical checks, or publish additional dossier revisions at any time.";
+      "Add new photos or notes anytime, ask the Assistant questions, or generate a new PDF report.";
   } else if (recommendedActions[0]) {
     headline = recommendedActions[0].title;
     subline = recommendedActions[0].rationale;
   }
 
-  // Semantic Gate readiness preview (mirrors src/backend/groq.ts rules)
-  const spatialReady = photoCount >= 1 && (evidenceCount >= 1 || confirmedOnPlanePositions >= 1 || noteCount >= 1);
+  const spatialReady =
+    photoCount >= 1 && (evidenceCount >= 1 || confirmedOnPlanePositions >= 1 || noteCount >= 1);
   const timelineReady = timelineCount >= 2 || noteCount >= 2;
   const contextualReady = noteCount >= 2 || (noteCount >= 1 && evidenceCount >= 1);
 
@@ -496,20 +487,20 @@ export function computeInvestigationProgression(
       spatial: {
         ready: spatialReady,
         detail: spatialReady
-          ? `${photoCount} plate(s), ${evidenceCount} exhibit(s), ${confirmedOnPlanePositions} mapped`
-          : "Needs at least 1 scene photograph plus 1 exhibit, note, or mapped coordinate",
+          ? `${photoCount} photo(s), ${evidenceCount} exhibit(s)`
+          : "Add at least 1 photo and 1 exhibit or note",
       },
       timeline: {
         ready: timelineReady,
         detail: timelineReady
-          ? `${timelineCount} timeline event(s), ${noteCount} note(s)`
-          : "Needs at least 2 timeline events or 2 field notes to compare sequence",
+          ? `${timelineCount} event(s), ${noteCount} note(s)`
+          : "Add at least 2 events or notes",
       },
       contextual: {
         ready: contextualReady,
         detail: contextualReady
           ? `${noteCount} note(s), ${evidenceCount} exhibit(s)`
-          : "Needs at least 2 field notes, or 1 note paired with confirmed evidence",
+          : "Add notes or evidence",
       },
     },
   };
@@ -528,39 +519,37 @@ export function summarizeHubCaseProgress(item: CaseListItem): HubCaseProgressSum
     item.unreviewed_detection_count > 0 || item.pending_extraction_count > 0;
 
   let stageLabel = "Intake Opened";
-  let nextStepHint = "Upload scene photographs or record initial notes";
+  let nextStepHint = "Add scene photos or field notes";
 
   if (item.photo_count === 0 && item.note_count === 0 && item.evidence_count === 0) {
     stageLabel = "Intake Opened";
-    nextStepHint = "Upload scene photographs or log initial field notes";
+    nextStepHint = "Add scene photos or field notes";
   } else if (item.unreviewed_detection_count > 0) {
     stageLabel = "Evidence Review";
-    nextStepHint = `${item.unreviewed_detection_count} unreviewed detection(s) awaiting disposition`;
+    nextStepHint = `${item.unreviewed_detection_count} detected item${item.unreviewed_detection_count === 1 ? "" : "s"} to review`;
   } else if (item.pending_extraction_count > 0) {
-    stageLabel = "Context Review";
-    nextStepHint = `${item.pending_extraction_count} extracted note claim(s) awaiting review`;
+    stageLabel = "Notes Review";
+    nextStepHint = `${item.pending_extraction_count} flagged note item${item.pending_extraction_count === 1 ? "" : "s"} to review`;
   } else if (item.report_count > 0 && item.analysis_is_current) {
     stageLabel = "Dossier Published";
-    nextStepHint = `${item.report_count} archived PDF revision(s) · ready for updates`;
-  } else if (item.analysis_count > 0) {
-    stageLabel = item.analysis_is_current ? "Analysis Complete" : "Analysis Stale";
-    nextStepHint = item.analysis_is_current
-      ? "Ready to publish or update PDF dossier"
-      : "Re-run consistency audit after recent edits";
+    nextStepHint = `${item.report_count} PDF report${item.report_count === 1 ? "" : "s"} generated`;
+  } else if (item.report_count > 0) {
+    stageLabel = "Report Generated";
+    nextStepHint = `${item.report_count} PDF report${item.report_count === 1 ? "" : "s"} saved`;
   } else if (item.confirmed_calibration_count > 0 || item.timeline_count > 0) {
-    stageLabel = "Reconstruction Active";
+    stageLabel = "In Progress";
     nextStepHint =
       item.timeline_count === 0
-        ? "Extract field notes to build chronology"
-        : "Run Tier A & Tier B consistency audit";
+        ? "Add field notes to build the timeline"
+        : "Ask the Assistant or generate a PDF report";
   } else if (item.photo_count > 0 || item.note_count > 0) {
-    stageLabel = "Scene Documentation";
+    stageLabel = "Documenting Scene";
     nextStepHint =
       item.photo_count === 0
-        ? "Upload scene photographs or extract written notes"
+        ? "Add scene photos or review notes"
         : item.evidence_count === 0
-          ? "Detect or mark evidence on ingested photographs"
-          : "Calibrate floorplan or extract notes into chronology";
+          ? "Detect or mark evidence on photos"
+          : "Generate floorplan or add notes";
   }
 
   return {

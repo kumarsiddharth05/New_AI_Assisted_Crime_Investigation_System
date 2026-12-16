@@ -4,17 +4,16 @@ import {
   Check,
   Crosshair,
   Edit3,
-  Eye,
+  Loader2,
   Plus,
   ScanSearch,
-  ShieldCheck,
+  Search,
   Upload,
   X,
 } from "lucide-react";
 import { api } from "../api.ts";
 import type {
   CaseWorkspacePayload,
-  Sam3RunSummaryDTO,
   WorkspaceActionCue,
   WorkspaceTab,
 } from "../types.ts";
@@ -31,6 +30,12 @@ interface PlatesEvidenceViewProps {
   onNotify?: (msg: string) => void;
 }
 
+const QUICK_DISMISS_REASONS = [
+  "Not relevant",
+  "Background object",
+  "False detection",
+];
+
 export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
   workspace,
   actionCue,
@@ -44,25 +49,21 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
   const [selectedPhotoId, setSelectedPhotoId] = useState<string>(
     workspace.photos[0]?.photo_id ?? ""
   );
-  const [overlayMode, setOverlayMode] = useState<"confirmed" | "all">("confirmed");
+  const [overlayMode, setOverlayMode] = useState<"confirmed" | "all">("all");
   const [dismissTarget, setDismissTarget] = useState<string | null>(null);
   const [dismissReason, setDismissReason] = useState("");
   const [busy, setBusy] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [detecting, setDetecting] = useState(false);
 
-  // Roboflow SAM 3 controls
-  const [showSam3Panel, setShowSam3Panel] = useState(false);
-  const [sam3Contextual, setSam3Contextual] = useState(false);
-  const [sam3CustomPrompts, setSam3CustomPrompts] = useState("");
-  const [sam3Threshold, setSam3Threshold] = useState("0.25");
-  const [sam3Summary, setSam3Summary] = useState<Sam3RunSummaryDTO | null>(null);
+  // Optional custom item search
+  const [showCustomSearch, setShowCustomSearch] = useState(false);
+  const [customPrompts, setCustomPrompts] = useState("");
 
   // Manual visual box drawing state
   const [drawMode, setDrawMode] = useState(false);
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
   const [draftBox, setDraftBox] = useState<[number, number, number, number] | null>(null);
   const [boxLabel, setBoxLabel] = useState("");
-  const [boxAutoConfirm, setBoxAutoConfirm] = useState(true);
   const annotatedImgRef = useRef<HTMLImageElement | null>(null);
 
   // Manual evidence form
@@ -77,14 +78,13 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
   const [editEvDesc, setEditEvDesc] = useState("");
   const [editEvPhotos, setEditEvPhotos] = useState<string[]>([]);
 
-  // Photo upload form — zero hardcoded room names
+  // Photo upload panel
   const [showUpload, setShowUpload] = useState(workspace.photos.length === 0);
   const [upRoom, setUpRoom] = useState("");
   const [upStandpoint, setUpStandpoint] = useState("");
 
   const roboflowConfigured = Boolean(workspace.integrations?.roboflow_configured);
 
-  // Sync selected photo & zero-state upload visibility when case or photos change
   useEffect(() => {
     setSelectedPhotoId((prev) =>
       workspace.photos.some((p) => p.photo_id === prev)
@@ -96,15 +96,13 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
     }
   }, [workspace.case.case_id, workspace.photos]);
 
-  // Honor contextual action cues from Overview / Progression Rail
   useEffect(() => {
     if (!actionCue) return;
     if (actionCue === "upload-photo") {
       setShowUpload(true);
-      setShowSam3Panel(false);
       onConsumeActionCue?.();
     } else if (actionCue === "run-sam3") {
-      setShowSam3Panel(true);
+      setShowCustomSearch(false);
       setShowUpload(false);
       onConsumeActionCue?.();
     } else if (actionCue === "draw-region") {
@@ -121,54 +119,54 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
     ? workspace.detections.filter((d) => d.photo_id === activePhoto.photo_id)
     : [];
 
-  const unreviewedOnPlate = photoDetections.filter((d) => d.disposition === "unreviewed").length;
-  const unpromotedConfirmedOnPlate = photoDetections.filter(
-    (d) => d.disposition === "confirmed" && !d.evidence_ref
-  ).length;
+  const pendingDetections = photoDetections.filter(
+    (d) => d.disposition === "unreviewed" || (d.disposition === "confirmed" && !d.evidence_ref)
+  );
+  const catalogedDetections = photoDetections.filter((d) => Boolean(d.evidence_ref));
+  const dismissedDetections = photoDetections.filter((d) => d.disposition === "dismissed");
+  const [showDismissed, setShowDismissed] = useState(false);
 
-  const handleConfirmDetection = async (detRef: string) => {
+  // One-click Add to Evidence (combines confirm + promote while preserving explicit human approval)
+  const handleAddDetectionToEvidence = async (
+    detRef: string,
+    label: string,
+    alreadyConfirmed: boolean
+  ) => {
     setBusy(true);
     try {
-      await api.reviewDetection(workspace.case.case_id, detRef, { disposition: "confirmed" });
+      if (!alreadyConfirmed) {
+        await api.reviewDetection(workspace.case.case_id, detRef, {
+          disposition: "confirmed",
+        });
+      }
+      await api.promoteDetection(workspace.case.case_id, detRef, { label });
       await onRefresh();
-      onNotify?.(`${detRef} confirmed by investigator. Promote it to add it to the Evidence Catalog.`);
+      onNotify?.(`Added “${label}” to confirmed evidence.`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to confirm detection.");
+      onError(err instanceof Error ? err.message : "Failed to add item to evidence.");
     } finally {
       setBusy(false);
     }
   };
 
-  const handleDismissDetection = async (detRef: string) => {
-    if (!dismissReason.trim()) {
-      onError("A mandatory non-empty forensic rationale is required to dismiss a candidate detection.");
+  const handleDismissDetection = async (detRef: string, reasonText?: string) => {
+    const finalReason = (reasonText ?? dismissReason).trim();
+    if (!finalReason) {
+      onError("Please choose or enter a short reason to dismiss this item.");
       return;
     }
     setBusy(true);
     try {
       await api.reviewDetection(workspace.case.case_id, detRef, {
         disposition: "dismissed",
-        reason: dismissReason.trim(),
+        reason: finalReason,
       });
       setDismissTarget(null);
       setDismissReason("");
       await onRefresh();
-      onNotify?.(`${detRef} dismissed with logged rationale.`);
+      onNotify?.("Item dismissed.");
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to dismiss detection.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePromoteDetection = async (detRef: string, label: string) => {
-    setBusy(true);
-    try {
-      await api.promoteDetection(workspace.case.case_id, detRef, { label });
-      await onRefresh();
-      onNotify?.(`Promoted ${detRef} (${label}) to the Confirmed Evidence Catalog.`);
-    } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to promote detection.");
+      onError(err instanceof Error ? err.message : "Failed to dismiss item.");
     } finally {
       setBusy(false);
     }
@@ -188,9 +186,9 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
       setManDesc("");
       setShowManualForm(false);
       await onRefresh();
-      onNotify?.("Manual evidence record added to catalog.");
+      onNotify?.("Exhibit added to evidence.");
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to create manual evidence.");
+      onError(err instanceof Error ? err.message : "Failed to add exhibit.");
     } finally {
       setBusy(false);
     }
@@ -205,8 +203,8 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
       try {
         const res = await api.uploadPhoto(workspace.case.case_id, {
           filename: file.name,
-          room: upRoom.trim() || "scene",
-          standpoint: upStandpoint.trim() || `Uploaded capture (${file.name})`,
+          room: upRoom.trim() || "Scene",
+          standpoint: upStandpoint.trim() || "",
           data_base64: String(reader.result || ""),
         });
         setShowUpload(false);
@@ -215,7 +213,7 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
         await onRefresh();
         const uploadedId = (res as { photo?: { photo_id?: string } }).photo?.photo_id;
         if (uploadedId) setSelectedPhotoId(uploadedId);
-        onNotify?.(`Photograph ${uploadedId ?? file.name} ingested and SHA-256 checksummed.`);
+        onNotify?.(`Photo added (${uploadedId ?? file.name}).`);
       } catch (err) {
         onError(err instanceof Error ? err.message : "Photo upload failed.");
       } finally {
@@ -225,30 +223,35 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const handleRunSam3 = async () => {
+  const handleDetectObjects = async () => {
     if (!activePhoto) return;
     setBusy(true);
-    setStatusMsg(null);
+    setDetecting(true);
     try {
-      const customList = sam3CustomPrompts
+      const customList = customPrompts
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
       const res = await api.runSam3Detection(workspace.case.case_id, activePhoto.photo_id, {
-        include_contextual: sam3Contextual,
+        include_contextual: true,
         custom_prompts: customList,
-        confidence_threshold: Number(sam3Threshold) || 0.25,
+        confidence_threshold: 0.25,
       });
-      setSam3Summary(res.run_summary);
       setOverlayMode("all");
+      setShowCustomSearch(false);
+      setCustomPrompts("");
       await onRefresh();
-      setStatusMsg(
-        `Roboflow SAM 3 staged ${res.run_summary.retained_count} unreviewed candidate(s) (${res.run_summary.suppressed_count} suppressed across ${res.run_summary.batch_count} batch(es), ${res.run_summary.latency_ms} ms).`
+      const count = res.run_summary.retained_count;
+      onNotify?.(
+        count > 0
+          ? `Found ${count} item${count === 1 ? "" : "s"} to review on ${activePhoto.photo_id}.`
+          : `No new items detected on ${activePhoto.photo_id}. Try searching for specific items or marking them manually.`
       );
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Roboflow SAM 3 detection failed.");
+      onError(err instanceof Error ? err.message : "Object detection failed.");
     } finally {
       setBusy(false);
+      setDetecting(false);
     }
   };
 
@@ -302,30 +305,36 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
     setDragStart(null);
   };
 
+  // One-step manual mark: saves region and adds directly as confirmed evidence
   const handleSaveManualBox = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activePhoto || !draftBox || !boxLabel.trim()) return;
     if (draftBox[2] - draftBox[0] < 6 || draftBox[3] - draftBox[1] < 6) {
-      onError("Drawn region is too small (minimum 6×6 px). Drag a larger box over the item.");
+      onError("Please drag a slightly larger box around the item.");
       return;
     }
     setBusy(true);
-    setStatusMsg(null);
     try {
-      await api.createManualDetection(workspace.case.case_id, activePhoto.photo_id, {
-        label: boxLabel.trim(),
-        bbox_xyxy: draftBox,
-        auto_confirm: boxAutoConfirm,
-      });
+      const label = boxLabel.trim();
+      const created = (await api.createManualDetection(
+        workspace.case.case_id,
+        activePhoto.photo_id,
+        {
+          label,
+          bbox_xyxy: draftBox,
+          auto_confirm: true,
+        }
+      )) as { detection?: { ref?: string } };
+      if (created?.detection?.ref) {
+        await api.promoteDetection(workspace.case.case_id, created.detection.ref, { label });
+      }
       setDraftBox(null);
       setBoxLabel("");
       setDrawMode(false);
       await onRefresh();
-      setStatusMsg(
-        `Manual visual region recorded on ${activePhoto.ref} (${boxAutoConfirm ? "confirmed — ready to promote to evidence" : "unreviewed"}).`
-      );
+      onNotify?.(`Marked and added “${label}” to evidence.`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to save manual visual region.");
+      onError(err instanceof Error ? err.message : "Failed to save marked item.");
     } finally {
       setBusy(false);
     }
@@ -355,15 +364,14 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
       });
       setEditingEvRef(null);
       await onRefresh();
-      setStatusMsg(`Updated evidence record ${evRef} and linked photographs.`);
+      onNotify?.("Exhibit updated.");
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Failed to update evidence record.");
+      onError(err instanceof Error ? err.message : "Failed to update exhibit.");
     } finally {
       setBusy(false);
     }
   };
 
-  // Compute live visual overlay box in rendered CSS coordinates while drawing
   const liveBoxStyle = (() => {
     if (!drawMode || !draftBox) return null;
     const m = getImageLayoutMetrics();
@@ -378,44 +386,35 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
   const renderUploadPanel = (isZeroState: boolean) => (
     <div
       className={`p-5 border space-y-3 ${
-        isZeroState
-          ? "bg-[#FAF9F6] border-[#1E3A5F]"
-          : "bg-[#FAF9F6] border-[#E2DFD7]"
+        isZeroState ? "bg-[#FAF9F6] border-[#1E3A5F]" : "bg-[#FAF9F6] border-[#E2DFD7]"
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-[#1E3A5F]">
-            {isZeroState
-              ? "Step 1 · Ingest Your First Scene Photograph (PNG / JPEG · SHA-256 Protected)"
-              : "Ingest Immutable Original Photograph (PNG / JPEG · SHA-256 Protected)"}
-          </p>
-          <p className="text-xs text-[#525B6B] mt-0.5">
-            Original pixels are archived untouched; annotations, crops, and detections stay strictly on derivative layers.
-          </p>
-        </div>
+        <p className="text-xs font-semibold text-[#171A21]">
+          {isZeroState ? "Upload your first scene photograph" : "Upload a scene photograph"}
+        </p>
         {!isZeroState && (
           <button
             type="button"
             onClick={() => setShowUpload(false)}
-            className="text-xs text-[#5B616E] cursor-pointer"
+            className="text-xs text-[#525B6B] hover:text-[#171A21] cursor-pointer"
           >
             Cancel
           </button>
         )}
       </div>
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
         <div>
           <label
             htmlFor="plate-room-input"
-            className="block font-mono text-[10.5px] uppercase text-[#525B6B] mb-1"
+            className="block text-xs text-[#525B6B] mb-1"
           >
-            Room / Area
+            Room / Area <span className="text-[#7A8291]">(optional)</span>
           </label>
           <input
             id="plate-room-input"
             type="text"
-            placeholder="e.g., Entry hallway, Storage Unit 12"
+            placeholder="e.g., Harbor Room"
             value={upRoom}
             onChange={(e) => setUpRoom(e.target.value)}
             className="w-full px-3 py-2 text-xs bg-white border border-[#D4D0C5]"
@@ -424,23 +423,23 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
         <div>
           <label
             htmlFor="plate-standpoint-input"
-            className="block font-mono text-[10.5px] uppercase text-[#525B6B] mb-1"
+            className="block text-xs text-[#525B6B] mb-1"
           >
-            Camera Standpoint / Direction
+            Camera Viewpoint <span className="text-[#7A8291]">(optional)</span>
           </label>
           <input
             id="plate-standpoint-input"
             type="text"
-            placeholder="e.g., Threshold looking north across floor"
+            placeholder="e.g., Doorway looking north"
             value={upStandpoint}
             onChange={(e) => setUpStandpoint(e.target.value)}
             className="w-full px-3 py-2 text-xs bg-white border border-[#D4D0C5]"
           />
         </div>
-        <div className="flex items-end">
-          <label className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer">
+        <div>
+          <label className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer rounded-[2px]">
             <Upload className="w-3.5 h-3.5" />
-            {busy ? "Ingesting Photograph…" : "Choose PNG / JPEG File"}
+            {busy ? "Uploading…" : "Choose Photo (PNG / JPG)"}
             <input
               type="file"
               accept="image/png,image/jpeg"
@@ -455,31 +454,46 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
   );
 
   return (
-    <div className="max-w-[1220px] mx-auto px-4 py-2 space-y-8">
-      {/* Section 02 — Side-by-Side Scene Documentation Plates */}
-      <section className="bg-white border border-[#E2DFD7] p-8 space-y-6">
-        <div className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-[#171A21]">
+    <div className="max-w-[1160px] mx-auto space-y-7">
+      {/* Scene Photographs & Detection Review */}
+      <section className="bg-white border border-[#E2DFD7] p-7 space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-[#E2DFD7]">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#1E3A5F]">
-              Section 02 · Visual Intelligence &amp; Immutability
-            </p>
-            <h1 className="font-serif text-2xl font-semibold text-[#171A21] mt-1">
-              Scene Documentation Plates &amp; Candidate Review
+            <h1 className="font-serif text-[26px] font-semibold text-[#171A21]">
+              Photos &amp; Evidence
             </h1>
+            <p className="text-xs text-[#525B6B] mt-0.5">
+              Upload scene photographs, detect or mark items, and add relevant items to your
+              evidence list.
+            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {activePhoto && (
               <>
                 <button
                   type="button"
+                  disabled={busy || !roboflowConfigured}
+                  onClick={handleDetectObjects}
+                  title={!roboflowConfigured ? "Object detection is not configured on the server" : undefined}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] disabled:opacity-50 cursor-pointer rounded-[2px]"
+                >
+                  {detecting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ScanSearch className="w-3.5 h-3.5" />
+                  )}
+                  {detecting ? "Detecting…" : "Detect Objects"}
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
-                    setShowSam3Panel((v) => !v);
+                    setShowCustomSearch((v) => !v);
                     setShowUpload(false);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-[#1E3A5F] text-[#1E3A5F] hover:bg-[#1E3A5F]/5 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-[#D4D0C5] hover:border-[#1E3A5F] text-[#171A21] cursor-pointer rounded-[2px]"
                 >
-                  <ScanSearch className="w-3.5 h-3.5" />
-                  Roboflow SAM 3
+                  <Search className="w-3.5 h-3.5" />
+                  Find Specific Item
                 </button>
                 <button
                   type="button"
@@ -488,14 +502,14 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                     setDraftBox(null);
                     setOverlayMode("all");
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border cursor-pointer rounded-[2px] ${
                     drawMode
                       ? "bg-[#991B1B] text-white border-[#991B1B]"
                       : "bg-white text-[#171A21] border-[#D4D0C5] hover:border-[#1E3A5F]"
                   }`}
                 >
                   <Crosshair className="w-3.5 h-3.5" />
-                  {drawMode ? "Exit Draw Region" : "Draw Visual Region"}
+                  {drawMode ? "Done Marking" : "Mark Item"}
                 </button>
               </>
             )}
@@ -504,172 +518,76 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                 type="button"
                 onClick={() => {
                   setShowUpload((v) => !v);
-                  setShowSam3Panel(false);
+                  setShowCustomSearch(false);
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-[#D4D0C5] hover:border-[#1E3A5F] text-[#171A21] cursor-pointer rounded-[2px]"
               >
                 <Upload className="w-3.5 h-3.5" />
-                Ingest Scene Photo
+                Add Photo
               </button>
             )}
           </div>
         </div>
 
-        {statusMsg && (
-          <div className="px-4 py-2.5 bg-[#EFF6F3] border border-[#2E5E4E]/30 text-xs font-mono text-[#2E5E4E] flex items-center justify-between gap-2">
-            <span>{statusMsg}</span>
+        {/* Optional Custom Search Bar */}
+        {showCustomSearch && activePhoto && (
+          <div className="p-4 bg-[#FAF9F6] border border-[#E2DFD7] flex flex-wrap items-center gap-3">
+            <input
+              type="text"
+              placeholder="Items to look for (comma-separated, e.g. crowbar, keycard, shattered glass)"
+              value={customPrompts}
+              onChange={(e) => setCustomPrompts(e.target.value)}
+              className="flex-1 min-w-[240px] px-3 py-1.5 text-xs bg-white border border-[#D4D0C5]"
+            />
             <button
               type="button"
-              onClick={() => setStatusMsg(null)}
-              className="text-[11px] underline cursor-pointer"
+              disabled={busy || !roboflowConfigured}
+              onClick={handleDetectObjects}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] disabled:opacity-50 cursor-pointer rounded-[2px]"
             >
-              Dismiss
+              {detecting ? "Searching…" : "Search Photo"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCustomSearch(false)}
+              className="text-xs text-[#525B6B] hover:text-[#171A21] cursor-pointer"
+            >
+              Cancel
             </button>
           </div>
         )}
 
-        {/* Roboflow SAM 3 Concept Segmentation Panel */}
-        {showSam3Panel && activePhoto && (
-          <div className="p-5 bg-[#FAF9F6] border border-[#E2DFD7] space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-[#1E3A5F]">
-                  Module 2 · Roboflow Serverless SAM 3 Concept Segmentation ({activePhoto.ref})
-                </p>
-                <p className="text-[11.5px] text-[#5B616E] mt-0.5">
-                  3-Layer Forensic Vocabulary (18 core default concepts + 12 contextual + custom prompts).
-                  All detections begin strictly as <span className="font-mono text-[#92400E]">unreviewed</span> candidates.
-                </p>
-              </div>
-              <span className="font-mono text-[10px] uppercase px-2 py-0.5 bg-white border border-[#D4D0C5] text-[#5B616E]">
-                {roboflowConfigured ? "Roboflow API Ready" : "ROBOFLOW_API_KEY not set on server"}
-              </span>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-              <label className="md:col-span-4 inline-flex items-center gap-2 text-xs text-[#171A21] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={sam3Contextual}
-                  onChange={(e) => setSam3Contextual(e.target.checked)}
-                />
-                <span>Include Layer 2 Contextual (+12 concepts)</span>
-              </label>
-              <input
-                type="text"
-                placeholder="Layer 3 custom prompts (comma-separated, e.g. crowbar, keycard)"
-                value={sam3CustomPrompts}
-                onChange={(e) => setSam3CustomPrompts(e.target.value)}
-                className="md:col-span-5 px-3 py-1.5 text-xs bg-white border border-[#D4D0C5]"
-              />
-              <div className="md:col-span-3 flex items-center gap-2">
-                <label className="text-[11px] font-mono text-[#5B616E] shrink-0">Min Conf</label>
-                <input
-                  type="number"
-                  step="0.05"
-                  min="0.05"
-                  max="0.95"
-                  value={sam3Threshold}
-                  onChange={(e) => setSam3Threshold(e.target.value)}
-                  className="w-20 px-2 py-1.5 text-xs font-mono bg-white border border-[#D4D0C5]"
-                />
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              {sam3Summary ? (
-                <span className="font-mono text-[11px] text-[#2E5E4E]">
-                  Last Run: {sam3Summary.prompts_sent} concepts ({sam3Summary.batch_count} batches) ·
-                  raw {sam3Summary.raw_count} → retained {sam3Summary.retained_count} (suppressed{" "}
-                  {sam3Summary.suppressed_count}) · {sam3Summary.latency_ms} ms
-                </span>
-              ) : (
-                <span className="text-[11px] text-[#5B616E]">
-                  8-step post-processing enforces “Suspected bloodstain” safeguard &amp; IoU ≥ 0.50 same-class NMS.
-                </span>
-              )}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowSam3Panel(false)}
-                  className="px-2.5 py-1.5 text-xs text-[#5B616E] cursor-pointer"
-                >
-                  Close
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !roboflowConfigured}
-                  onClick={handleRunSam3}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] disabled:opacity-50 cursor-pointer"
-                >
-                  <ScanSearch className="w-3.5 h-3.5" />
-                  {busy ? "Segmenting…" : "Run Roboflow SAM 3"}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Upload Original Photo Form (open directly on zero photos) */}
         {(showUpload || workspace.photos.length === 0) &&
           renderUploadPanel(workspace.photos.length === 0)}
 
-        {workspace.photos.length > 0 && (
+        {workspace.photos.length > 0 && activePhoto && (
           <>
-            {/* Contextual Guidance Banner inside Plates */}
-            {activePhoto && photoDetections.length === 0 && !showSam3Panel && !drawMode && (
-              <div className="px-4 py-3 bg-[#FAF9F6] border border-[#E2DFD7] flex flex-wrap items-center justify-between gap-3">
-                <p className="text-xs text-[#374151]">
-                  <strong className="text-[#171A21]">Next on {activePhoto.ref}:</strong> Initiate automated
-                  object detection with Roboflow SAM 3 or draw a manual visual region directly on the right-hand plate.
-                </p>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowSam3Panel(true)}
-                    className="px-2.5 py-1 text-xs font-medium bg-[#1E3A5F] text-white cursor-pointer"
-                  >
-                    Open SAM 3 Detection
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDrawMode(true);
-                      setOverlayMode("all");
-                    }}
-                    className="px-2.5 py-1 text-xs font-medium bg-white border border-[#D4D0C5] text-[#171A21] cursor-pointer"
-                  >
-                    Draw Region
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Plate Switcher + Overlay Layer Control */}
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            {/* Photo Selector & Overlay Switch */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 {workspace.photos.map((p, idx) => (
                   <button
                     key={p.photo_id}
                     type="button"
                     onClick={() => setSelectedPhotoId(p.photo_id)}
-                    className={`px-3 py-1.5 text-xs font-mono border transition-colors cursor-pointer ${
-                      activePhoto?.photo_id === p.photo_id
-                        ? "bg-[#1E3A5F] text-white border-[#1E3A5F]"
+                    className={`px-3 py-1.5 text-xs border transition-colors cursor-pointer rounded-[2px] ${
+                      activePhoto.photo_id === p.photo_id
+                        ? "bg-[#1E3A5F] text-white border-[#1E3A5F] font-medium"
                         : "bg-white text-[#374151] border-[#D4D0C5] hover:border-[#1E3A5F]"
                     }`}
                   >
-                    Plate {String(idx + 1).padStart(2, "0")} · {p.photo_id} ({p.room})
+                    Photo {idx + 1} · {p.room}
                   </button>
                 ))}
               </div>
-              <div className="flex items-center gap-2 text-xs">
-                <span className="text-[#5B616E]">Right Plate Overlay:</span>
+              <div className="flex items-center gap-1.5 text-xs">
                 <button
                   type="button"
                   onClick={() => setOverlayMode("confirmed")}
-                  className={`px-2.5 py-1 border text-xs cursor-pointer ${
+                  className={`px-2.5 py-1 border cursor-pointer rounded-[2px] ${
                     overlayMode === "confirmed"
                       ? "bg-[#171A21] text-white border-[#171A21]"
-                      : "bg-white text-[#5B616E] border-[#D4D0C5]"
+                      : "bg-white text-[#525B6B] border-[#D4D0C5]"
                   }`}
                 >
                   Confirmed Only
@@ -677,329 +595,290 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setOverlayMode("all")}
-                  className={`px-2.5 py-1 border text-xs cursor-pointer ${
+                  className={`px-2.5 py-1 border cursor-pointer rounded-[2px] ${
                     overlayMode === "all"
                       ? "bg-[#171A21] text-white border-[#171A21]"
-                      : "bg-white text-[#5B616E] border-[#D4D0C5]"
+                      : "bg-white text-[#525B6B] border-[#D4D0C5]"
                   }`}
                 >
-                  All Candidates
+                  All Detections
                 </button>
               </div>
             </div>
 
-            {/* Side-by-Side Unmodified Original vs Annotated Reproduction */}
-            {activePhoto && (
-              <>
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider">
-                      <span className="text-[#171A21]">Original Record · Unmodified</span>
-                      <span className="font-mono text-[#166534] inline-flex items-center gap-1">
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        {activePhoto.integrity_ok ? "SHA-256 Verified" : "Tamper Alert"}
-                      </span>
-                    </div>
-                    <div className="bg-[#F2F0EB] border border-[#E2DFD7]">
-                      <img
-                        src={activePhoto.image_url}
-                        alt={`Unmodified original ${activePhoto.ref}`}
-                        className="w-full h-[300px] object-contain"
-                      />
-                    </div>
-                  </div>
+            {/* Side-by-Side Original vs Marked Photo */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-[#525B6B]">
+                  <span className="font-medium text-[#171A21]">Original Photo</span>
+                  <RefLink refId={activePhoto.ref} onInspect={onInspectRef} />
+                </div>
+                <div className="bg-[#F2F0EB] border border-[#E2DFD7]">
+                  <img
+                    src={activePhoto.image_url}
+                    alt={`Original ${activePhoto.ref}`}
+                    className="w-full h-[310px] object-contain"
+                  />
+                </div>
+              </div>
 
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider">
-                      <span className="text-[#1E3A5F]">
-                        {drawMode
-                          ? "Draw Manual Region · Click & Drag on Plate"
-                          : `Annotated Reproduction · ${
-                              overlayMode === "confirmed" ? "Confirmed Overlay Only" : "All Machine Candidates"
-                            }`}
-                      </span>
-                      <span className="font-mono text-[#5B616E] inline-flex items-center gap-1">
-                        <Eye className="w-3.5 h-3.5" />
-                        Separate Derivative Layer
-                      </span>
-                    </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-[#525B6B]">
+                  <span className="font-medium text-[#1E3A5F]">
+                    {drawMode
+                      ? "Drag a box on the photo to mark an item"
+                      : overlayMode === "confirmed"
+                      ? "Confirmed Evidence Overlay"
+                      : "Detected & Marked Items"}
+                  </span>
+                </div>
+                <div
+                  data-testid="annotated-plate-surface"
+                  onMouseDown={handleBoxMouseDown}
+                  onMouseMove={handleBoxMouseMove}
+                  onMouseUp={handleBoxMouseUp}
+                  onMouseLeave={handleBoxMouseUp}
+                  className={`relative bg-[#F2F0EB] border select-none ${
+                    drawMode ? "border-[#991B1B] cursor-crosshair" : "border-[#E2DFD7]"
+                  }`}
+                >
+                  <img
+                    ref={annotatedImgRef}
+                    src={`${
+                      overlayMode === "confirmed"
+                        ? activePhoto.annotated_confirmed_url
+                        : activePhoto.annotated_all_url
+                    }&v=${workspace.case.source_fingerprint_sha256.slice(0, 8)}`}
+                    alt={`Annotated ${activePhoto.ref}`}
+                    draggable={false}
+                    className="w-full h-[310px] object-contain pointer-events-none"
+                  />
+                  {liveBoxStyle && (
                     <div
-                      data-testid="annotated-plate-surface"
-                      onMouseDown={handleBoxMouseDown}
-                      onMouseMove={handleBoxMouseMove}
-                      onMouseUp={handleBoxMouseUp}
-                      onMouseLeave={handleBoxMouseUp}
-                      className={`relative bg-[#F2F0EB] border select-none ${
-                        drawMode ? "border-[#991B1B] cursor-crosshair" : "border-[#E2DFD7]"
-                      }`}
-                    >
-                      <img
-                        ref={annotatedImgRef}
-                        src={`${
-                          overlayMode === "confirmed"
-                            ? activePhoto.annotated_confirmed_url
-                            : activePhoto.annotated_all_url
-                        }&v=${workspace.case.source_fingerprint_sha256.slice(0, 8)}`}
-                        alt={`Annotated overlay ${activePhoto.ref}`}
-                        draggable={false}
-                        className="w-full h-[300px] object-contain pointer-events-none"
-                      />
-                      {/* Live visual dashed rectangle overlay while drawing */}
-                      {liveBoxStyle && (
-                        <div
-                          className="absolute pointer-events-none border-2 border-dashed border-[#991B1B] bg-[#991B1B]/12"
-                          style={{
-                            left: `${liveBoxStyle.left}px`,
-                            top: `${liveBoxStyle.top}px`,
-                            width: `${liveBoxStyle.width}px`,
-                            height: `${liveBoxStyle.height}px`,
-                          }}
-                        />
-                      )}
-                      {drawMode && draftBox && (
-                        <div className="absolute bottom-2 left-2 right-2 bg-[#171A21]/90 text-white px-2.5 py-1 font-mono text-[10.5px] flex items-center justify-between pointer-events-none">
-                          <span>
-                            Selected BBox: [{draftBox[0]}, {draftBox[1]}, {draftBox[2]}, {draftBox[3]}] px
-                          </span>
-                          <span>
-                            {draftBox[2] - draftBox[0]}×{draftBox[3] - draftBox[1]} px
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Manual Drawn Box Save Bar */}
-                {drawMode && (
-                  <form
-                    onSubmit={handleSaveManualBox}
-                    className="p-4 bg-[#FDF2F2] border border-[#991B1B]/30 flex flex-wrap items-center gap-3"
-                  >
-                    <span className="font-mono text-[11px] font-semibold text-[#991B1B]">
-                      {draftBox
-                        ? `Region [${draftBox.join(", ")}] px`
-                        : "Drag a rectangle on the right-hand plate to mark an item"}
-                    </span>
-                    <input
-                      type="text"
-                      required
-                      placeholder="Region label (e.g. Pried Door Latch, Steel Crowbar)"
-                      value={boxLabel}
-                      onChange={(e) => setBoxLabel(e.target.value)}
-                      className="flex-1 min-w-[220px] px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5]"
+                      className="absolute pointer-events-none border-2 border-dashed border-[#991B1B] bg-[#991B1B]/12"
+                      style={{
+                        left: `${liveBoxStyle.left}px`,
+                        top: `${liveBoxStyle.top}px`,
+                        width: `${liveBoxStyle.width}px`,
+                        height: `${liveBoxStyle.height}px`,
+                      }}
                     />
-                    <label className="inline-flex items-center gap-1.5 text-xs text-[#171A21] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={boxAutoConfirm}
-                        onChange={(e) => setBoxAutoConfirm(e.target.checked)}
-                      />
-                      <span>Confirm immediately</span>
-                    </label>
-                    <button
-                      type="submit"
-                      disabled={busy || !draftBox}
-                      className="px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white disabled:opacity-50 cursor-pointer"
-                    >
-                      Save Region
-                    </button>
-                  </form>
-                )}
-
-                {/* Camera Standpoint & Cryptographic Metadata Strip */}
-                <div className="bg-[#FAF9F6] border border-[#E2DFD7] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-[#374151]">
-                    <strong className="text-[#171A21]">Standpoint:</strong> {activePhoto.standpoint}
-                  </span>
-                  <span className="font-mono text-[11px] text-[#5B616E]">
-                    {activePhoto.canonical_width}×{activePhoto.canonical_height} px (raw{" "}
-                    {activePhoto.width}×{activePhoto.height}) · EXIF {activePhoto.exif_orientation} ·
-                    SHA-256 {activePhoto.sha256.slice(0, 20)}…
-                  </span>
-                </div>
-
-                {/* Candidate Detection Review Table for Active Plate */}
-                <div className="space-y-3 pt-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-[#1E3A5F]">
-                      Detection Candidates on {activePhoto.ref} ({photoDetections.length})
-                    </h2>
-                    <span className="text-[11px] text-[#5B616E]">
-                      {unreviewedOnPlate > 0
-                        ? `${unreviewedOnPlate} unreviewed — confirm or dismiss before promotion`
-                        : unpromotedConfirmedOnPlate > 0
-                        ? `${unpromotedConfirmedOnPlate} confirmed — click Promote to Evidence to catalog`
-                        : "Detection candidate ≠ confirmed evidence · Human disposition required"}
-                    </span>
-                  </div>
-
-                  {photoDetections.length === 0 ? (
-                    <p className="text-xs text-[#5B616E] py-3">
-                      No visual detection candidates recorded on this plate yet.
-                    </p>
-                  ) : (
-                    <div className="divide-y divide-[#E2DFD7] border-t border-b border-[#E2DFD7]">
-                      {photoDetections.map((det) => (
-                        <div key={det.ref} className="py-3.5 space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div className="space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-2 text-xs">
-                                <RefLink refId={det.ref} onInspect={onInspectRef} />
-                                <span className="font-semibold text-[#171A21]">{det.label}</span>
-                                <span className="text-[#D4D0C5]">·</span>
-                                <span className="font-mono text-[#5B616E]">
-                                  conf {(det.confidence * 100).toFixed(0)}%
-                                </span>
-                                <span className="text-[#D4D0C5]">·</span>
-                                <span
-                                  className={`font-mono text-[11px] font-semibold uppercase ${
-                                    det.disposition === "confirmed"
-                                      ? "text-[#1E3A5F]"
-                                      : det.disposition === "unreviewed"
-                                      ? "text-[#92400E]"
-                                      : "text-[#5B616E]"
-                                  }`}
-                                >
-                                  {det.disposition === "confirmed"
-                                    ? "■ Confirmed"
-                                    : det.disposition === "unreviewed"
-                                    ? "○ Unreviewed"
-                                    : "× Dismissed"}
-                                </span>
-                                {det.evidence_ref && (
-                                  <>
-                                    <span className="text-[#D4D0C5]">·</span>
-                                    <span className="text-[#5B616E]">Promoted to</span>
-                                    <RefLink refId={det.evidence_ref} onInspect={onInspectRef} />
-                                  </>
-                                )}
-                              </div>
-                              <p className="text-[11px] font-mono text-[#5B616E]">
-                                Model: {det.source_model} · BBox [{det.bbox_xyxy.join(", ")}]
-                                {det.dismissal_reason ? ` · Dismissal reason: "${det.dismissal_reason}"` : ""}
-                              </p>
-                            </div>
-
-                            <div className="flex items-center gap-2">
-                              {det.disposition !== "confirmed" && (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => handleConfirmDetection(det.ref)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer"
-                                >
-                                  <Check className="w-3.5 h-3.5" />
-                                  Confirm
-                                </button>
-                              )}
-                              {det.disposition === "confirmed" && !det.evidence_ref && (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => handlePromoteDetection(det.ref, det.label)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[#2E5E4E] text-white hover:bg-[#234A3D] cursor-pointer"
-                                >
-                                  Promote to Evidence
-                                </button>
-                              )}
-                              {det.disposition !== "dismissed" && !det.evidence_ref && (
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() => {
-                                    setDismissTarget(det.ref);
-                                    setDismissReason("");
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-[#D4D0C5] text-[#5B616E] hover:border-[#991B1B] hover:text-[#991B1B] cursor-pointer"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                  Dismiss
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          {dismissTarget === det.ref && (
-                            <div className="flex flex-wrap items-center gap-2 pt-2 bg-[#FDF2F2] border border-[#E6B8B8] p-3">
-                              <input
-                                type="text"
-                                placeholder="Mandatory dismissal reason (e.g. architectural shadow, responder equipment)..."
-                                value={dismissReason}
-                                onChange={(e) => setDismissReason(e.target.value)}
-                                className="flex-1 min-w-[240px] px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5]"
-                              />
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => handleDismissDetection(det.ref)}
-                                className="px-3 py-1.5 text-xs font-medium bg-[#991B1B] text-white hover:bg-[#7F1D1D] cursor-pointer"
-                              >
-                                Record Dismissal
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setDismissTarget(null)}
-                                className="px-2 py-1.5 text-xs text-[#5B616E] cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
                   )}
                 </div>
-              </>
+              </div>
+            </div>
+
+            {activePhoto.standpoint && (
+              <p className="text-xs text-[#525B6B] font-serif italic">{activePhoto.standpoint}</p>
+            )}
+
+            {/* Manual Draw Box Save Bar */}
+            {drawMode && (
+              <form
+                onSubmit={handleSaveManualBox}
+                className="p-4 bg-[#FDF2F2] border border-[#991B1B]/30 flex flex-wrap items-center gap-3"
+              >
+                <span className="text-xs font-medium text-[#991B1B]">
+                  {draftBox ? "Box selected — name this item:" : "Click and drag on the right photo"}
+                </span>
+                <input
+                  type="text"
+                  required
+                  placeholder="Item name (e.g., Broken glass, Crowbar)"
+                  value={boxLabel}
+                  onChange={(e) => setBoxLabel(e.target.value)}
+                  className="flex-1 min-w-[200px] px-3 py-1.5 text-xs bg-white border border-[#D4D0C5]"
+                />
+                <button
+                  type="submit"
+                  disabled={busy || !draftBox}
+                  className="px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white disabled:opacity-50 cursor-pointer rounded-[2px]"
+                >
+                  Add to Evidence
+                </button>
+              </form>
+            )}
+
+            {/* Items Detected on Photo (Pending Review) */}
+            {pendingDetections.length > 0 && (
+              <div className="space-y-2.5 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#92400E]">
+                    Detected Items to Review ({pendingDetections.length})
+                  </h2>
+                  <span className="text-xs text-[#525B6B]">
+                    Items only become evidence when you add them
+                  </span>
+                </div>
+
+                <div className="divide-y divide-[#ECE9E2] border-t border-b border-[#E2DFD7]">
+                  {pendingDetections.map((det) => (
+                    <div key={det.ref} className="py-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-semibold text-[#171A21]">{det.label}</span>
+                          <span className="font-mono text-[11px] text-[#525B6B]">
+                            {Math.round(det.confidence * 100)}%
+                          </span>
+                          <RefLink refId={det.ref} onInspect={onInspectRef} />
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              handleAddDetectionToEvidence(
+                                det.ref,
+                                det.label,
+                                det.disposition === "confirmed"
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] disabled:opacity-50 cursor-pointer rounded-[2px]"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            Add to Evidence
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setDismissTarget(dismissTarget === det.ref ? null : det.ref);
+                              setDismissReason("");
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-[#525B6B] border border-[#D4D0C5] hover:border-[#991B1B] hover:text-[#991B1B] cursor-pointer rounded-[2px]"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+
+                      {dismissTarget === det.ref && (
+                        <div className="flex flex-wrap items-center gap-2 bg-[#FAF9F6] border border-[#E2DFD7] p-3">
+                          <span className="text-xs text-[#525B6B]">Quick reason:</span>
+                          {QUICK_DISMISS_REASONS.map((r) => (
+                            <button
+                              key={r}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleDismissDetection(det.ref, r)}
+                              className="px-2.5 py-1 text-xs bg-white border border-[#D4D0C5] hover:border-[#991B1B] hover:text-[#991B1B] cursor-pointer rounded-[2px]"
+                            >
+                              {r}
+                            </button>
+                          ))}
+                          <input
+                            type="text"
+                            placeholder="Or enter another reason..."
+                            value={dismissReason}
+                            onChange={(e) => setDismissReason(e.target.value)}
+                            className="flex-1 min-w-[160px] px-2.5 py-1 text-xs bg-white border border-[#D4D0C5]"
+                          />
+                          {dismissReason.trim() && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleDismissDetection(det.ref)}
+                              className="px-2.5 py-1 text-xs font-medium bg-[#991B1B] text-white cursor-pointer rounded-[2px]"
+                            >
+                              Dismiss
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Quiet Toggle for Already Reviewed / Dismissed Detections */}
+            {(dismissedDetections.length > 0 || (pendingDetections.length === 0 && catalogedDetections.length > 0)) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#525B6B] pt-1">
+                <span>
+                  {catalogedDetections.length} item{catalogedDetections.length === 1 ? "" : "s"}{" "}
+                  added from this photo
+                  {dismissedDetections.length > 0
+                    ? ` · ${dismissedDetections.length} dismissed`
+                    : ""}
+                </span>
+                {dismissedDetections.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDismissed((v) => !v)}
+                    className="text-[#1E3A5F] hover:underline cursor-pointer"
+                  >
+                    {showDismissed ? "Hide dismissed" : "Show dismissed"}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {showDismissed && dismissedDetections.length > 0 && (
+              <div className="divide-y divide-[#ECE9E2] border-t border-b border-[#E2DFD7] text-xs">
+                {dismissedDetections.map((det) => (
+                  <div key={det.ref} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-[#525B6B]">
+                    <span>
+                      <span className="line-through">{det.label}</span>
+                      {det.dismissal_reason ? ` — ${det.dismissal_reason}` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleAddDetectionToEvidence(det.ref, det.label, false)}
+                      className="text-[#1E3A5F] hover:underline cursor-pointer"
+                    >
+                      Restore &amp; Add
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
           </>
         )}
       </section>
 
-      {/* Section 04 — Confirmed Evidence Profiles */}
-      <section className="bg-white border border-[#E2DFD7] p-8 space-y-6">
-        <div className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-[#171A21]">
+      {/* Confirmed Evidence Catalog */}
+      <section className="bg-white border border-[#E2DFD7] p-7 space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-[#E2DFD7]">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#1E3A5F]">
-              Section 04 · Authoritative Evidence Catalog
-            </p>
-            <h2 className="font-serif text-2xl font-semibold text-[#171A21] mt-1">
-              Confirmed Evidence Profiles ({workspace.evidence.length})
+            <h2 className="font-serif text-2xl font-semibold text-[#171A21]">
+              Confirmed Evidence ({workspace.evidence.length})
             </h2>
           </div>
           <div className="flex items-center gap-2">
             {workspace.evidence.length > 0 && workspace.photos.length > 0 && onNavigate && (
               <button
                 type="button"
-                onClick={() => onNavigate("spatial", workspace.planes.length === 0 ? "new-plane" : null)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-[#1E3A5F] text-[#1E3A5F] hover:bg-[#1E3A5F]/5 cursor-pointer"
+                onClick={() => onNavigate("spatial")}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-[#1E3A5F] text-[#1E3A5F] hover:bg-[#1E3A5F]/5 cursor-pointer rounded-[2px]"
               >
-                Map Exhibits Spatially
+                View on Floorplan
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             )}
             <button
               type="button"
               onClick={() => setShowManualForm((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#D4D0C5] text-[#171A21] hover:border-[#1E3A5F] hover:text-[#1E3A5F] cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[#D4D0C5] text-[#171A21] hover:border-[#1E3A5F] hover:text-[#1E3A5F] cursor-pointer rounded-[2px]"
             >
               <Plus className="w-3.5 h-3.5" />
-              Add Manual Evidence
+              Add Manually
             </button>
           </div>
         </div>
 
         {showManualForm && (
-          <form onSubmit={handleCreateManualEvidence} className="p-5 bg-[#FAF9F6] border border-[#E2DFD7] space-y-3">
-            <p className="text-xs font-semibold uppercase tracking-wider text-[#1E3A5F]">
-              Create First-Class Manual Evidence Record (No Detector Required)
-            </p>
+          <form
+            onSubmit={handleCreateManualEvidence}
+            className="p-5 bg-[#FAF9F6] border border-[#E2DFD7] space-y-3"
+          >
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <input
                 type="text"
                 required
-                placeholder="Evidence label (e.g. Footwear Impression, Swabbed Residue)"
+                placeholder="Exhibit name (e.g., Footwear impression, Broken glass)"
                 value={manLabel}
                 onChange={(e) => setManLabel(e.target.value)}
                 className="px-3 py-2 text-xs bg-white border border-[#D4D0C5]"
@@ -1009,17 +888,17 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                 onChange={(e) => setManPhotoRef(e.target.value)}
                 className="px-3 py-2 text-xs bg-white border border-[#D4D0C5]"
               >
-                <option value="">No linked photograph (field observation only)</option>
+                <option value="">No linked photo</option>
                 {workspace.photos.map((p) => (
                   <option key={p.ref} value={p.ref}>
-                    Link to {p.ref} ({p.room})
+                    {p.ref} ({p.room})
                   </option>
                 ))}
               </select>
             </div>
             <textarea
               rows={2}
-              placeholder="Factual physical description and collection notes (avoid unverified chemical claims)..."
+              placeholder="Physical description or notes (optional)..."
               value={manDesc}
               onChange={(e) => setManDesc(e.target.value)}
               className="w-full px-3 py-2 text-xs bg-white border border-[#D4D0C5]"
@@ -1028,27 +907,28 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowManualForm(false)}
-                className="px-3 py-1.5 text-xs text-[#5B616E] cursor-pointer"
+                className="px-3 py-1.5 text-xs text-[#525B6B] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={busy}
-                className="px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer"
+                className="px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer rounded-[2px]"
               >
-                Save Evidence Record
+                Add Exhibit
               </button>
             </div>
           </form>
         )}
 
         {workspace.evidence.length === 0 ? (
-          <p className="text-sm text-[#5B616E]">
-            No confirmed evidence records yet. Confirm and promote a detection candidate above, or log a manual physical exhibit directly.
+          <p className="text-sm text-[#525B6B]">
+            No confirmed evidence yet. Detect objects on a photo above, mark an item directly, or
+            add an exhibit manually.
           </p>
         ) : (
-          <div className="divide-y divide-[#E2DFD7] border-t border-b border-[#E2DFD7]">
+          <div className="divide-y divide-[#ECE9E2]">
             {workspace.evidence.map((ev) => {
               const posRev = workspace.positions
                 .flatMap((p) => p.revisions)
@@ -1060,46 +940,42 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                 )?.revision;
 
               return (
-                <article key={ev.ref} className="py-5 grid grid-cols-1 md:grid-cols-12 gap-5 items-start">
+                <article
+                  key={ev.ref}
+                  className="py-5 grid grid-cols-1 md:grid-cols-12 gap-5 items-start"
+                >
                   <div className="md:col-span-3">
                     {ev.crop_url ? (
                       <div className="bg-[#F2F0EB] border border-[#E2DFD7] p-1">
                         <img
                           src={ev.crop_url}
-                          alt={`Cropped exhibit ${ev.label}`}
-                          className="w-full h-32 object-contain"
+                          alt={ev.label}
+                          className="w-full h-28 object-contain"
                         />
                       </div>
                     ) : (
-                      <div className="h-32 bg-[#FAF9F6] border border-[#E2DFD7] flex items-center justify-center text-center px-3">
-                        <span className="font-mono text-[11px] text-[#5B616E]">
-                          Manual Catalog Entry<br />(No Detector Crop)
-                        </span>
+                      <div className="h-28 bg-[#FAF9F6] border border-[#E2DFD7] flex items-center justify-center text-center px-3">
+                        <span className="text-xs text-[#525B6B]">Manual entry</span>
                       </div>
                     )}
                   </div>
 
                   <div className="md:col-span-9 space-y-2">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <h3 className="font-serif text-lg font-semibold text-[#171A21]">
-                        <RefLink refId={ev.ref} onInspect={onInspectRef} className="mr-2 text-xs" />
-                        {ev.label}
+                      <h3 className="font-serif text-lg font-semibold text-[#171A21] flex items-baseline gap-2">
+                        <RefLink refId={ev.ref} onInspect={onInspectRef} className="text-xs" />
+                        <span>{ev.label}</span>
                       </h3>
-                      <div className="flex items-center gap-3">
-                        <span className="font-mono text-[11px] font-semibold text-[#1E3A5F]">
-                          ■ {ev.creation_source === "manual" ? "Manual Record · Investigator" : "Confirmed by Investigator"}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            editingEvRef === ev.ref ? setEditingEvRef(null) : startEditEvidence(ev)
-                          }
-                          className="inline-flex items-center gap-1 text-[11px] font-mono text-[#5B616E] hover:text-[#1E3A5F] cursor-pointer"
-                        >
-                          <Edit3 className="w-3 h-3" />
-                          {editingEvRef === ev.ref ? "Close" : "Edit"}
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          editingEvRef === ev.ref ? setEditingEvRef(null) : startEditEvidence(ev)
+                        }
+                        className="inline-flex items-center gap-1 text-xs text-[#525B6B] hover:text-[#1E3A5F] cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        {editingEvRef === ev.ref ? "Close" : "Edit"}
+                      </button>
                     </div>
 
                     {editingEvRef === ev.ref ? (
@@ -1108,40 +984,40 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                           type="text"
                           value={editEvLabel}
                           onChange={(e) => setEditEvLabel(e.target.value)}
-                          placeholder="Evidence label"
+                          placeholder="Exhibit name"
                           className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5]"
                         />
                         <textarea
                           rows={2}
                           value={editEvDesc}
                           onChange={(e) => setEditEvDesc(e.target.value)}
-                          placeholder="Factual description..."
+                          placeholder="Description..."
                           className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5]"
                         />
                         {workspace.photos.length > 0 && (
-                          <div className="space-y-1">
-                            <span className="font-mono text-[10px] uppercase text-[#5B616E]">
-                              Linked Scene Photographs (Multi-Photo Evidence):
-                            </span>
-                            <div className="flex flex-wrap gap-3 text-xs">
-                              {workspace.photos.map((ph) => (
-                                <label key={ph.ref} className="inline-flex items-center gap-1.5 font-mono cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={editEvPhotos.includes(ph.ref)}
-                                    onChange={() => toggleEditEvPhoto(ph.ref)}
-                                  />
-                                  <span>{ph.ref} ({ph.room})</span>
-                                </label>
-                              ))}
-                            </div>
+                          <div className="flex flex-wrap gap-3 text-xs">
+                            {workspace.photos.map((ph) => (
+                              <label
+                                key={ph.ref}
+                                className="inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={editEvPhotos.includes(ph.ref)}
+                                  onChange={() => toggleEditEvPhoto(ph.ref)}
+                                />
+                                <span>
+                                  {ph.ref} ({ph.room})
+                                </span>
+                              </label>
+                            ))}
                           </div>
                         )}
                         <div className="flex justify-end gap-2">
                           <button
                             type="button"
                             onClick={() => setEditingEvRef(null)}
-                            className="px-2.5 py-1 text-xs text-[#5B616E] cursor-pointer"
+                            className="px-2.5 py-1 text-xs text-[#525B6B] cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -1149,40 +1025,37 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => handleSaveEditEvidence(ev.ref)}
-                            className="px-3 py-1 text-xs font-medium bg-[#1E3A5F] text-white cursor-pointer"
+                            className="px-3 py-1 text-xs font-medium bg-[#1E3A5F] text-white cursor-pointer rounded-[2px]"
                           >
-                            Save Changes
+                            Save
                           </button>
                         </div>
                       </div>
                     ) : (
                       <>
-                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-[#5B616E]">
-                          <span>Source:</span>
-                          {ev.source_det_ref ? (
-                            <RefLink refId={ev.source_det_ref} onInspect={onInspectRef} />
-                          ) : (
-                            <span>Manual entry</span>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#525B6B]">
+                          {ev.photo_refs.length > 0 && (
+                            <span className="inline-flex items-center gap-1">
+                              Photo:{" "}
+                              {ev.photo_refs.map((pr) => (
+                                <RefLink key={pr} refId={pr} onInspect={onInspectRef} />
+                              ))}
+                            </span>
                           )}
-                          <span className="text-[#D4D0C5]">·</span>
-                          <span>Photos:</span>
-                          {ev.photo_refs.length > 0 ? (
-                            ev.photo_refs.map((pr) => <RefLink key={pr} refId={pr} onInspect={onInspectRef} />)
-                          ) : (
-                            <span>None linked</span>
-                          )}
-                          <span className="text-[#D4D0C5]">·</span>
-                          <span>Spatial Coordinate:</span>
+                          <span>·</span>
                           {posRev ? (
                             posRev.off_plane_flag ? (
-                              <span className="text-[#92400E]">Off-plane ({posRev.off_plane_reason})</span>
+                              <span className="text-[#92400E]">
+                                Off floor ({posRev.off_plane_reason ?? "elevated"})
+                              </span>
                             ) : (
-                              <span className="text-[#171A21] font-semibold">
-                                ({posRev.plane_x.toFixed(2)}, {posRev.plane_y.toFixed(2)} {posRev.unit === "meters" ? "m" : "rel"})
+                              <span className="font-mono text-[#171A21]">
+                                Floorplan ({posRev.plane_x.toFixed(2)}, {posRev.plane_y.toFixed(2)}
+                                {posRev.unit === "meters" ? " m" : ""})
                               </span>
                             )
                           ) : (
-                            <span>Not yet projected</span>
+                            <span>Not yet on floorplan</span>
                           )}
                         </div>
                         {ev.description && (

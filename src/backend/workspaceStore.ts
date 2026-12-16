@@ -1440,7 +1440,11 @@ export class WorkspaceStore {
     let rawId = params.case_id?.trim() || "";
     if (!rawId) {
       let seq = 1;
-      while (this.cases.has(`CASE-${String(seq).padStart(3, "0")}`)) {
+      while (
+        this.cases.has(`CASE-${String(seq).padStart(3, "0")}`) ||
+        (this.db.assetsDir &&
+          fs.existsSync(path.join(this.db.assetsDir, "cases", `CASE-${String(seq).padStart(3, "0")}`)))
+      ) {
         seq += 1;
       }
       rawId = `CASE-${String(seq).padStart(3, "0")}`;

@@ -17,7 +17,6 @@ import {
   Loader2,
   Plus,
   RefreshCw,
-  Sparkles,
   Users,
   X,
 } from "lucide-react";
@@ -32,16 +31,23 @@ interface NotesChronologyViewProps {
   onNotify: (msg: string) => void;
 }
 
-const CONTEXT_CATEGORIES = [
-  "witness_statement",
-  "observation",
-  "temporal_information",
-  "spatial_reference",
-  "physical_evidence_note",
-  "access_and_entry",
-  "uncertainty",
-  "procedural_action",
+const CATEGORY_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "witness_statement", label: "Witness statement" },
+  { value: "observation", label: "Observation" },
+  { value: "temporal_information", label: "Time & sequence" },
+  { value: "spatial_reference", label: "Location & layout" },
+  { value: "physical_evidence_note", label: "Physical evidence" },
+  { value: "access_and_entry", label: "Entry & access" },
+  { value: "uncertainty", label: "Uncertainty / gap" },
+  { value: "procedural_action", label: "Follow-up / action" },
 ];
+
+function formatCategoryLabel(category: string): string {
+  return (
+    CATEGORY_OPTIONS.find((c) => c.value === category)?.label ??
+    category.replace(/_/g, " ")
+  );
+}
 
 type ContextFilter =
   | "all"
@@ -50,41 +56,6 @@ type ContextFilter =
   | "uncertainty"
   | "temporal_information"
   | "evidence_access";
-
-function formatRoleBadge(role?: string): string {
-  switch (role) {
-    case "interview":
-      return "Interview";
-    case "documentation":
-      return "Documentation";
-    case "reference_to_earlier_event":
-      return "Prior Ref";
-    default:
-      return "Occurrence";
-  }
-}
-
-function formatVerificationLabel(status?: string): {
-  label: string;
-  className: string;
-} {
-  if (status === "corroborated") {
-    return {
-      label: "Corroborated",
-      className: "bg-[#EFF6F3] text-[#2E5E4E] border-[#2E5E4E]/35",
-    };
-  }
-  if (status === "investigator_reviewed") {
-    return {
-      label: "Verified",
-      className: "bg-[#EFF6F3] text-[#2E5E4E] border-[#2E5E4E]/35",
-    };
-  }
-  return {
-    label: "Auto-Extracted",
-    className: "bg-[#F3F6FA] text-[#1E3A5F] border-[#1E3A5F]/25",
-  };
-}
 
 export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   workspace,
@@ -96,6 +67,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   onNotify,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [extractingRef, setExtractingRef] = useState<string | null>(null);
 
   // New note form — open automatically when case has 0 notes
@@ -109,13 +81,13 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   const [editNoteText, setEditNoteText] = useState("");
   const [expandedHistoryRef, setExpandedHistoryRef] = useState<string | null>(null);
 
-  // Flagged candidate review inline forms (only when ungrounded/ambiguous items exist)
+  // Flagged candidate review inline forms (only shown when flagged items exist)
   const [correctingId, setCorrectingId] = useState<string | null>(null);
   const [correctedText, setCorrectedText] = useState("");
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [rejectionReason, setRejectionReason] = useState("");
 
-  // Inline edit state for auto-populated/active context entries
+  // Inline edit state for context entries
   const [editingCtxId, setEditingCtxId] = useState<string | null>(null);
   const [editCtxContent, setEditCtxContent] = useState("");
   const [editCtxCategory, setEditCtxCategory] = useState("observation");
@@ -126,9 +98,8 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   const groqAvailable = Boolean(
     workspace.integrations?.groq_configured ?? workspace.analysis.groq_configured
   );
-  const [useGroqExtract, setUseGroqExtract] = useState(true);
 
-  // Manual confirmed context form
+  // Manual fact form
   const [showManualCtx, setShowManualCtx] = useState(false);
   const [manualCategory, setManualCategory] = useState("observation");
   const [manualSourceRef, setManualSourceRef] = useState(workspace.notes[0]?.ref ?? "");
@@ -168,79 +139,106 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
     if (contextFilter === "all") return activeContext;
     if (contextFilter === "evidence_access") {
       return activeContext.filter((c) =>
-        ["physical_evidence_note", "access_and_entry", "spatial_reference", "procedural_action"].includes(
-          c.category
-        )
+        [
+          "physical_evidence_note",
+          "access_and_entry",
+          "spatial_reference",
+          "procedural_action",
+        ].includes(c.category)
       );
     }
     return activeContext.filter((c) => c.category === contextFilter);
   }, [activeContext, contextFilter]);
 
   const entities = workspace.entities ?? [];
-  const coverageMap = workspace.extraction_coverage ?? {};
 
+  // Save note AND automatically extract people, key facts, and timeline in one step
   const handleCreateNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newNoteText.trim()) return;
     setBusy(true);
+    setBusyLabel("Saving & analyzing note…");
     try {
-      await api.createNote(workspace.case.case_id, {
+      const created = (await api.createNote(workspace.case.case_id, {
         text: newNoteText.trim(),
         note_type: newNoteType,
         author: newNoteAuthor.trim() || workspace.case.investigator,
-      });
+      })) as { note?: { ref?: string } };
       setNewNoteText("");
       setShowNewNote(false);
+
+      const noteRef = created?.note?.ref;
+      if (noteRef) {
+        try {
+          const res = await api.extractFromNote(workspace.case.case_id, noteRef, {
+            use_groq: groqAvailable,
+          });
+          await onRefresh();
+          const peopleCount = res.entities?.length ?? 0;
+          const eventCount = res.timeline?.length ?? 0;
+          const factCount = res.auto_populated_count ?? res.confirmed_context?.length ?? 0;
+          onNotify(
+            `Note saved — found ${peopleCount} people, ${eventCount} timeline event(s), and ${factCount} key fact(s).`
+          );
+          return;
+        } catch {
+          await onRefresh();
+          onNotify("Note saved. Click Re-analyze on the note if you want to retry extraction.");
+          return;
+        }
+      }
       await onRefresh();
-      onNotify(
-        "Field note saved (Revision 1). Click Extract Context & Timeline to automatically populate people, structured facts, and chronology."
-      );
+      onNotify("Note saved.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
       setBusy(false);
+      setBusyLabel(null);
     }
   };
 
+  // Save note edit AND automatically refresh extracted people/timeline
   const handleSaveNoteEdit = async (noteRef: string) => {
     if (!editNoteText.trim()) return;
     setBusy(true);
+    setBusyLabel("Updating note & timeline…");
     try {
       await api.editNote(workspace.case.case_id, noteRef, {
         text: editNoteText.trim(),
         author: workspace.case.investigator,
       });
       setEditingNoteRef(null);
-      await onRefresh();
-      onNotify(`${noteRef} appended as new immutable revision (prior revisions preserved).`);
+      try {
+        await api.extractFromNote(workspace.case.case_id, noteRef, {
+          use_groq: groqAvailable,
+        });
+        await onRefresh();
+        onNotify("Note updated and timeline refreshed.");
+      } catch {
+        await onRefresh();
+        onNotify("Note updated.");
+      }
     } catch (err) {
       onError((err as Error).message);
     } finally {
       setBusy(false);
+      setBusyLabel(null);
     }
   };
 
-  const handleExtractFromNote = async (noteRef: string) => {
+  const handleReanalyzeNote = async (noteRef: string) => {
     setBusy(true);
     setExtractingRef(noteRef);
     try {
       const res = await api.extractFromNote(workspace.case.case_id, noteRef, {
-        use_groq: groqAvailable && useGroqExtract,
+        use_groq: groqAvailable,
       });
       await onRefresh();
-      const cov = res.coverage;
-      const covNote =
-        cov && cov.expected_temporal_count > 0
-          ? ` · ${cov.covered_temporal_count}/${cov.expected_temporal_count} explicit timestamps covered`
-          : "";
-      const flaggedCount = res.flagged_count ?? res.candidates.length;
-      const flaggedNote =
-        flaggedCount > 0 ? ` · ${flaggedCount} item(s) flagged for review` : "";
-      const populatedCount = res.auto_populated_count ?? res.confirmed_context?.length ?? 0;
-      const entityCount = res.entities?.length ?? 0;
-      const timelineCount = res.timeline?.length ?? 0;
+      const peopleCount = res.entities?.length ?? 0;
+      const eventCount = res.timeline?.length ?? 0;
+      const factCount = res.auto_populated_count ?? res.confirmed_context?.length ?? 0;
       onNotify(
-        `Extracted ${populatedCount} structured record(s), ${entityCount} individual(s), and ${timelineCount} chronological event(s) from ${noteRef}${covNote}${flaggedNote}.`
+        `Updated from ${noteRef}: ${peopleCount} people, ${eventCount} timeline event(s), and ${factCount} key fact(s).`
       );
     } catch (err) {
       onError((err as Error).message);
@@ -253,19 +251,10 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   const handleVerifyContext = async (ctx: ConfirmedContextDTO) => {
     setBusy(true);
     try {
-      const nextStatus =
-        ctx.verification_status === "investigator_reviewed"
-          ? "corroborated"
-          : "investigator_reviewed";
       await api.updateContext(workspace.case.case_id, ctx.context_id, {
-        verification_status: nextStatus,
+        verification_status: "investigator_reviewed",
       });
       await onRefresh();
-      onNotify(
-        `${ctx.context_id} marked ${
-          nextStatus === "corroborated" ? "corroborated" : "investigator verified"
-        }.`
-      );
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -294,7 +283,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
       });
       setEditingCtxId(null);
       await onRefresh();
-      onNotify(`${contextId} updated and timeline synchronized.`);
+      onNotify("Entry updated.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -302,14 +291,14 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
     }
   };
 
-  const handleWithdrawContext = async (contextId: string) => {
+  const handleRemoveContext = async (contextId: string) => {
     setBusy(true);
     try {
       await api.withdrawContext(workspace.case.case_id, contextId, {
-        reason: "Withdrawn by investigator during review",
+        reason: "Removed by investigator",
       });
       await onRefresh();
-      onNotify(`${contextId} withdrawn and chronology updated.`);
+      onNotify("Entry removed.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -323,25 +312,17 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   ) => {
     setBusy(true);
     try {
-      if (decision === "reject" && !rejectionReason.trim()) {
-        onError("Provide a mandatory rejection reason.");
-        setBusy(false);
-        return;
-      }
       await api.reviewCandidate(workspace.case.case_id, candidateId, {
         decision,
         corrected_content: decision === "correct" ? correctedText.trim() : undefined,
-        rejection_reason: decision === "reject" ? rejectionReason.trim() : undefined,
+        rejection_reason:
+          decision === "reject" ? rejectionReason.trim() || "Dismissed by investigator" : undefined,
       });
       setCorrectingId(null);
       setRejectingId(null);
       setRejectionReason("");
       await onRefresh();
-      onNotify(
-        decision === "reject"
-          ? "Flagged item rejected and excluded from case records."
-          : "Flagged item verified and added to case context and timeline."
-      );
+      onNotify(decision === "reject" ? "Item dismissed." : "Item added to case facts.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -365,7 +346,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
       setManualTemporal("");
       setShowManualCtx(false);
       await onRefresh();
-      onNotify("Verified context entry added directly by investigator.");
+      onNotify("Entry added.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -373,20 +354,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
     }
   };
 
-  const handleRegenerateTimeline = async () => {
-    setBusy(true);
-    try {
-      await api.regenerateTimeline(workspace.case.case_id);
-      await onRefresh();
-      onNotify("Unified chronology refreshed from active case context.");
-    } catch (err) {
-      onError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // Horizontal SVG Chronology Axis computation
+  // Horizontal SVG Timeline Axis
   const timedEvents = useMemo(
     () => workspace.timeline.filter((t) => t.start_minutes !== null),
     [workspace.timeline]
@@ -417,45 +385,28 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   const renderFieldNotesSection = () => (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21] flex items-center gap-2">
+        <h2 className="font-serif text-xl font-semibold text-[#171A21] flex items-center gap-2">
           <FileText className="w-4 h-4 text-[#1E3A5F]" />
-          Investigator Field Notes ({workspace.notes.length})
-        </h3>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono">
-          <label className="inline-flex items-center gap-1.5 text-[#171A21] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={groqAvailable && useGroqExtract}
-              disabled={!groqAvailable}
-              onChange={(e) => setUseGroqExtract(e.target.checked)}
-            />
-            <span>
-              {groqAvailable
-                ? "Holistic LLM + Deterministic Grounding"
-                : "Deterministic NLP Extractor (Offline)"}
-            </span>
-          </label>
-        </div>
+          Field Notes ({workspace.notes.length})
+        </h2>
       </div>
 
       {showNewNote && (
         <form
           onSubmit={handleCreateNote}
-          className={`bg-white border p-5 space-y-3 ${
+          className={`bg-white border p-5 space-y-3.5 ${
             workspace.notes.length === 0 ? "border-[#1E3A5F]" : "border-[#E2DFD7]"
           }`}
         >
           <div className="flex items-center justify-between">
-            <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#1E3A5F] font-semibold">
-              {workspace.notes.length === 0
-                ? "Step 1 · Record Field Notes or Witness Statements"
-                : "Record New Field Note (Immutable Revision 1)"}
-            </p>
+            <h3 className="text-sm font-semibold text-[#171A21]">
+              {workspace.notes.length === 0 ? "Add your first field note" : "New Field Note"}
+            </h3>
             {workspace.notes.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowNewNote(false)}
-                className="text-xs text-[#525B6B] cursor-pointer"
+                className="text-xs text-[#525B6B] hover:text-[#171A21] cursor-pointer"
               >
                 Cancel
               </button>
@@ -463,13 +414,11 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
-              <label className="block text-[11px] font-mono uppercase text-[#525B6B] mb-1">
-                Note Type
-              </label>
+              <label className="block text-xs text-[#525B6B] mb-1">Type</label>
               <select
                 value={newNoteType}
                 onChange={(e) => setNewNoteType(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-[12px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
+                className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5] rounded-[2px]"
               >
                 <option value="observation">Scene Observation</option>
                 <option value="witness_statement">Witness Statement</option>
@@ -478,14 +427,12 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
               </select>
             </div>
             <div>
-              <label className="block text-[11px] font-mono uppercase text-[#525B6B] mb-1">
-                Author
-              </label>
+              <label className="block text-xs text-[#525B6B] mb-1">Author</label>
               <input
                 value={newNoteAuthor}
                 onChange={(e) => setNewNoteAuthor(e.target.value)}
-                placeholder="Investigator or officer name"
-                className="w-full px-2.5 py-1.5 text-[12px] border border-[#E2DFD7] rounded-[2px]"
+                placeholder="Investigator name"
+                className="w-full px-2.5 py-1.5 text-xs border border-[#D4D0C5] rounded-[2px]"
               />
             </div>
           </div>
@@ -494,19 +441,20 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
             onChange={(e) => setNewNoteText(e.target.value)}
             rows={5}
             required
-            placeholder="Write or paste full field notes, scene observations, witness statements, timestamps (exact or approximate), and open uncertainties..."
-            className="w-full px-3 py-2 text-[13px] border border-[#E2DFD7] rounded-[2px] leading-relaxed"
+            placeholder="Write or paste scene observations, witness accounts, times, and open questions..."
+            className="w-full px-3 py-2 text-[13px] border border-[#D4D0C5] rounded-[2px] leading-relaxed focus:outline-none focus:border-[#1E3A5F]"
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-[#525B6B]">
-              After saving, click <strong>Extract Context &amp; Timeline</strong> to automatically populate Involved Individuals, Case Context, and the Chronological Timeline.
+            <span className="text-xs text-[#525B6B]">
+              Saving automatically pulls out involved people, key facts, and timeline events.
             </span>
             <button
               type="submit"
               disabled={busy}
-              className="px-3.5 py-1.5 text-[12px] font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
             >
-              Save Field Note
+              {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {busyLabel ?? "Save Note"}
             </button>
           </div>
         </form>
@@ -515,48 +463,38 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
       {workspace.notes.length > 0 && (
         <div className="grid grid-cols-1 gap-4">
           {workspace.notes.map((note) => {
-            const cov = coverageMap[note.ref];
             const isExtracting = extractingRef === note.ref;
             return (
               <div key={note.ref} className="bg-white border border-[#E2DFD7] p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ECE9E2] pb-2.5">
-                  <div className="flex flex-wrap items-center gap-2.5 font-mono text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-[#525B6B]">
                     <RefLink refId={note.ref} onInspect={onInspectRef} />
-                    <span className="px-1.5 py-0.5 bg-[#FAF9F6] border border-[#E2DFD7] text-[#171A21]">
-                      Rev {note.revision}
-                    </span>
-                    <span className="uppercase text-[#525B6B]">
+                    <span>·</span>
+                    <span className="capitalize text-[#171A21] font-medium">
                       {note.note_type.replace(/_/g, " ")}
                     </span>
-                    <span className="text-[#525B6B]">· {note.author}</span>
-                    {cov && (
-                      <span
-                        className={`px-1.5 py-0.5 border text-[10px] ${
-                          cov.is_complete
-                            ? "bg-[#EFF6F3] text-[#2E5E4E] border-[#2E5E4E]/30"
-                            : "bg-[#FCF8EE] text-[#92400E] border-[#92400E]/30"
-                        }`}
-                      >
-                        {cov.expected_temporal_count > 0
-                          ? `${cov.covered_temporal_count}/${cov.expected_temporal_count} timestamps captured`
-                          : "Extracted"}
-                        {cov.recovery_attempted ? " · recovery pass" : ""}
-                      </span>
+                    <span>·</span>
+                    <span>{note.author}</span>
+                    {note.revision > 1 && (
+                      <>
+                        <span>·</span>
+                        <span className="font-mono text-[11px]">Edited ({note.revision})</span>
+                      </>
                     )}
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleExtractFromNote(note.ref)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-mono bg-[#1E3A5F] text-white hover:bg-[#152B47] rounded-[2px] disabled:opacity-50 cursor-pointer"
+                      onClick={() => handleReanalyzeNote(note.ref)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs bg-white border border-[#D4D0C5] hover:border-[#1E3A5F] text-[#171A21] rounded-[2px] disabled:opacity-50 cursor-pointer"
                     >
                       {isExtracting ? (
                         <Loader2 className="w-3 h-3 animate-spin" />
                       ) : (
-                        <Sparkles className="w-3 h-3" />
+                        <RefreshCw className="w-3 h-3" />
                       )}
-                      {isExtracting ? "Extracting…" : "Extract Context & Timeline"}
+                      {isExtracting ? "Updating…" : "Re-analyze"}
                     </button>
                     <button
                       type="button"
@@ -564,9 +502,9 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                         setEditingNoteRef(note.ref);
                         setEditNoteText(note.text);
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7] hover:border-[#171A21] text-[#171A21] rounded-[2px] cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs bg-white border border-[#D4D0C5] hover:border-[#1E3A5F] text-[#171A21] rounded-[2px] cursor-pointer"
                     >
-                      <Edit3 className="w-3 h-3" /> Edit (New Rev)
+                      <Edit3 className="w-3 h-3" /> Edit
                     </button>
                     {note.revisions.length > 1 && (
                       <button
@@ -574,16 +512,16 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                         onClick={() =>
                           setExpandedHistoryRef((cur) => (cur === note.ref ? null : note.ref))
                         }
-                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono text-[#525B6B] hover:text-[#171A21] cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[#525B6B] hover:text-[#171A21] cursor-pointer"
                       >
-                        <History className="w-3 h-3" /> {note.revisions.length} Revs
+                        <History className="w-3 h-3" /> History ({note.revisions.length})
                       </button>
                     )}
                   </div>
                 </div>
 
                 {editingNoteRef === note.ref ? (
-                  <div className="space-y-2">
+                  <div className="space-y-2.5">
                     <textarea
                       value={editNoteText}
                       onChange={(e) => setEditNoteText(e.target.value)}
@@ -594,7 +532,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setEditingNoteRef(null)}
-                        className="px-3 py-1 text-[11px] border border-[#E2DFD7] rounded-[2px] cursor-pointer"
+                        className="px-3 py-1.5 text-xs text-[#525B6B] cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -602,9 +540,10 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                         type="button"
                         disabled={busy}
                         onClick={() => handleSaveNoteEdit(note.ref)}
-                        className="px-3 py-1 text-[11px] font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
                       >
-                        Append Rev {note.revision + 1}
+                        {busy && <Loader2 className="w-3 h-3 animate-spin" />}
+                        Save Update
                       </button>
                     </div>
                   </div>
@@ -616,19 +555,17 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
 
                 {expandedHistoryRef === note.ref && (
                   <div className="mt-3 pt-3 border-t border-[#ECE9E2] space-y-2">
-                    <p className="font-mono text-[10px] uppercase text-[#525B6B]">
-                      Immutable Revision History
-                    </p>
+                    <p className="text-xs font-medium text-[#525B6B]">Previous Versions</p>
                     {note.revisions.map((r) => (
                       <div
                         key={r.revision}
-                        className="p-2.5 bg-[#FAF9F6] border border-[#ECE9E2] text-[12px] space-y-1"
+                        className="p-3 bg-[#FAF9F6] border border-[#ECE9E2] text-xs space-y-1"
                       >
-                        <div className="flex justify-between font-mono text-[10px] text-[#525B6B] tabular-nums">
+                        <div className="flex justify-between font-mono text-[11px] text-[#525B6B]">
                           <span>
-                            Rev {r.revision} · {r.edited_by} · {r.edited_at.slice(0, 19)}
+                            Version {r.revision} · {r.edited_by}
                           </span>
-                          <span>SHA-256: {r.sha256.slice(0, 12)}…</span>
+                          <span>{r.edited_at.replace("T", " ").slice(0, 16)}</span>
                         </div>
                         <p className="text-[#171A21] whitespace-pre-wrap">{r.text}</p>
                       </div>
@@ -643,58 +580,41 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
     </div>
   );
 
-  // Only displayed when there are genuinely flagged/ungrounded items awaiting manual review
+  // Only shown if any items were genuinely flagged for review
   const renderFlaggedQueue = () => {
     if (pendingCandidates.length === 0) return null;
     return (
       <div className="bg-white border border-[#92400E]/40">
-        <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#FCF8EE] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 text-[#92400E] shrink-0 mt-0.5" />
-            <div>
-              <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#92400E]">
-                Flagged Items Requiring Review ({pendingCandidates.length})
-              </h3>
-              <p className="text-[11.5px] text-[#5A2D0C] mt-0.5">
-                Grounded records are already populated automatically. Only items that could not be
-                strictly verified against source text appear here for optional review.
-              </p>
-            </div>
-          </div>
+        <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#FCF8EE] flex items-center gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-[#92400E] shrink-0" />
+          <p className="text-xs text-[#5A2D0C]">
+            <strong className="text-[#92400E]">
+              {pendingCandidates.length} item{pendingCandidates.length === 1 ? "" : "s"} need a
+              quick check
+            </strong>{" "}
+            before joining the timeline.
+          </p>
         </div>
         <div className="divide-y divide-[#ECE9E2]">
           {pendingCandidates.map((cand) => (
             <div key={cand.candidate_id} className="p-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-mono text-[11px]">
-                  <span className="font-semibold text-[#171A21]">{cand.candidate_id}</span>
-                  <span className="px-1.5 py-0.5 bg-[#FAF9F6] border border-[#E2DFD7] text-[#1E3A5F] uppercase text-[10px]">
-                    {cand.category.replace(/_/g, " ")}
-                  </span>
-                  <RefLink refId={cand.note_ref} onInspect={onInspectRef} />
-                  <span className="text-[#525B6B]">Rev {cand.note_revision}</span>
-                </div>
-                <span className="px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-[2px] bg-[#FCF8EE] text-[#92400E] border-[#92400E]/30">
-                  Flagged
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#525B6B]">
+                <span>{formatCategoryLabel(cand.category)}</span>
+                <RefLink refId={cand.note_ref} onInspect={onInspectRef} />
               </div>
-
               <p className="text-[13px] text-[#171A21]">{cand.content}</p>
               {cand.source_excerpt && (
-                <blockquote className="text-[11.5px] font-mono text-[#525B6B] bg-[#FAF9F6] border border-[#ECE9E2] px-3 py-1.5">
-                  Excerpt: “{cand.source_excerpt}”
-                </blockquote>
+                <p className="text-xs italic text-[#525B6B]">“{cand.source_excerpt}”</p>
               )}
-
               <div className="pt-1 space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={busy}
                     onClick={() => handleReviewCandidate(cand.candidate_id, "accept")}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono bg-[#2E5E4E] text-white rounded-[2px] cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
                   >
-                    <Check className="w-3 h-3" /> Accept
+                    <Check className="w-3 h-3" /> Keep
                   </button>
                   <button
                     type="button"
@@ -703,17 +623,15 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                       setCorrectedText(cand.content);
                       setRejectingId(null);
                     }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7] text-[#171A21] rounded-[2px] cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs bg-white border border-[#D4D0C5] text-[#171A21] rounded-[2px] cursor-pointer"
                   >
-                    <Edit3 className="w-3 h-3" /> Correct &amp; Accept
+                    <Edit3 className="w-3 h-3" /> Edit
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setRejectingId(cand.candidate_id);
-                      setCorrectingId(null);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono bg-white border border-[#991B1B]/40 text-[#991B1B] rounded-[2px] cursor-pointer"
+                    disabled={busy}
+                    onClick={() => handleReviewCandidate(cand.candidate_id, "reject")}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs bg-white border border-[#D4D0C5] text-[#525B6B] hover:text-[#991B1B] rounded-[2px] cursor-pointer"
                   >
                     <X className="w-3 h-3" /> Dismiss
                   </button>
@@ -724,15 +642,15 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                     <input
                       value={correctedText}
                       onChange={(e) => setCorrectedText(e.target.value)}
-                      className="flex-1 px-2.5 py-1 text-[12px] border border-[#E2DFD7] rounded-[2px]"
+                      className="flex-1 px-2.5 py-1 text-xs border border-[#D4D0C5] rounded-[2px]"
                     />
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => handleReviewCandidate(cand.candidate_id, "correct")}
-                      className="px-3 py-1 text-[11px] font-mono bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
+                      className="px-3 py-1 text-xs font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
                     >
-                      Save Correction
+                      Save
                     </button>
                   </div>
                 )}
@@ -742,16 +660,16 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                     <input
                       value={rejectionReason}
                       onChange={(e) => setRejectionReason(e.target.value)}
-                      placeholder="Mandatory dismissal reason..."
-                      className="flex-1 px-2.5 py-1 text-[12px] border border-[#991B1B]/40 rounded-[2px]"
+                      placeholder="Optional note..."
+                      className="flex-1 px-2.5 py-1 text-xs border border-[#D4D0C5] rounded-[2px]"
                     />
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => handleReviewCandidate(cand.candidate_id, "reject")}
-                      className="px-3 py-1 text-[11px] font-mono bg-[#991B1B] text-white rounded-[2px] cursor-pointer"
+                      className="px-3 py-1 text-xs font-medium bg-[#991B1B] text-white rounded-[2px] cursor-pointer"
                     >
-                      Confirm Dismiss
+                      Dismiss
                     </button>
                   </div>
                 )}
@@ -766,39 +684,29 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   const isEmptyChronology = workspace.timeline.length === 0 && activeContext.length === 0;
 
   return (
-    <div className="space-y-8">
+    <div className="max-w-[1160px] mx-auto space-y-7">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E2DFD7] pb-4">
         <div>
-          <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[#525B6B]">
-            04 · Field Notes, Structured Context &amp; Unified Chronology
+          <h1 className="font-serif text-[26px] font-semibold tracking-tight text-[#171A21]">
+            Notes &amp; Timeline
+          </h1>
+          <p className="text-xs text-[#525B6B] mt-0.5">
+            Write field notes and witness accounts to build the people directory, key facts, and
+            chronological timeline.
           </p>
-          <h2 className="font-serif text-[24px] font-semibold tracking-tight text-[#171A21] mt-1">
-            Notes, Involved Individuals &amp; Timeline
-          </h2>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowNewNote((s) => !s)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium bg-white border border-[#E2DFD7] hover:border-[#1E3A5F] text-[#171A21] rounded-[2px] cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            New Field Note
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={handleRegenerateTimeline}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium bg-[#1E3A5F] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh Timeline
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setShowNewNote((s) => !s)}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          Add Note
+        </button>
       </div>
 
-      {/* When empty, put Field Notes FIRST for natural zero-friction onboarding */}
+      {/* When empty, put Field Notes first so the investigator can write right away */}
       {isEmptyChronology && (
         <>
           {renderFlaggedQueue()}
@@ -806,38 +714,39 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
         </>
       )}
 
-      {/* Involved Individuals Directory (auto-populated from holistic extraction) */}
+      {/* People Involved */}
       {entities.length > 0 && (
         <div className="bg-white border border-[#E2DFD7]">
-          <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21] flex items-center gap-2">
-              <Users className="w-4 h-4 text-[#1E3A5F]" />
-              Involved Individuals ({entities.length})
-            </h3>
-            <span className="font-mono text-[10px] text-[#525B6B]">
-              Canonicalized across notes &amp; linked to source provenance
-            </span>
+          <div className="px-5 py-3.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex items-center gap-2">
+            <Users className="w-4 h-4 text-[#1E3A5F]" />
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
+              People Involved ({entities.length})
+            </h2>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 divide-y md:divide-y-0 md:gap-px bg-[#ECE9E2]">
-            {entities.map((ent) => (
+            {entities.map((ent) => {
+              const distinctAliases = ent.aliases.filter(
+                (a) => a.trim().toLowerCase() !== ent.canonical_name.trim().toLowerCase()
+              );
+              return (
               <div key={ent.entity_id} className="bg-white p-4 space-y-1.5">
-                <div className="flex items-start justify-between gap-2">
+                <div className="flex items-baseline justify-between gap-2">
                   <div>
-                    <div className="text-[13.5px] font-semibold text-[#171A21]">
+                    <div className="text-[14px] font-semibold text-[#171A21]">
                       {ent.canonical_name}
                     </div>
-                    {ent.aliases.length > 0 && (
-                      <div className="text-[11px] font-mono text-[#525B6B]">
-                        Also referenced as: {ent.aliases.join(", ")}
+                    {distinctAliases.length > 0 && (
+                      <div className="text-[11px] text-[#525B6B]">
+                        Also: {distinctAliases.join(", ")}
                       </div>
                     )}
                   </div>
-                  <span className="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-[#FAF9F6] border border-[#E2DFD7] text-[#1E3A5F] shrink-0">
+                  <span className="text-[11px] font-medium text-[#1E3A5F] capitalize shrink-0">
                     {ent.role}
                   </span>
                 </div>
                 {ent.attributes.length > 0 && (
-                  <ul className="text-[12px] text-[#374151] space-y-0.5 pt-1">
+                  <ul className="text-xs text-[#374151] space-y-0.5 pt-0.5">
                     {ent.attributes.slice(0, 3).map((attr, idx) => (
                       <li key={idx} className="leading-snug">
                         • {attr}
@@ -845,52 +754,40 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                     ))}
                   </ul>
                 )}
-                {ent.source_ref && (
-                  <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono text-[#525B6B]">
-                    <span>Source:</span>
-                    <RefLink refId={ent.source_ref} onInspect={onInspectRef} />
-                  </div>
-                )}
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
 
-      {/* Flagged items banner (only shown if any items need review) */}
       {!isEmptyChronology && renderFlaggedQueue()}
 
-      {/* Horizontal Vector Chronology Diagram */}
-      <div className="bg-white border border-[#E2DFD7] p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Clock className="w-4 h-4 text-[#1E3A5F]" />
-            <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21]">
-              Unified Chronological Axis ({workspace.timeline.length} Events)
-            </h3>
+      {/* Visual Timeline Axis */}
+      {timedEvents.length > 0 && (
+        <div className="bg-white border border-[#E2DFD7] p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-[#1E3A5F]" />
+              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
+                Timeline ({workspace.timeline.length} Events)
+              </h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-[#525B6B]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#1E3A5F] inline-block" /> Exact time
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-white border-2 border-[#92400E] inline-block" />{" "}
+                Approximate
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3.5 h-2.5 hatch-unresolved border border-[#92400E]/50 inline-block" />{" "}
+                Time window
+              </span>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-4 font-mono text-[10px] text-[#525B6B]">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-[#1E3A5F] inline-block" /> Exact
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-white border-2 border-[#92400E] inline-block" />{" "}
-              Approximate
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-3.5 h-2.5 hatch-unresolved border border-[#92400E]/50 inline-block" />{" "}
-              Interval / Window
-            </span>
-          </div>
-        </div>
 
-        {timedEvents.length === 0 ? (
-          <p className="text-[13px] text-[#525B6B] py-3">
-            Record a field note above and click <strong>Extract Context &amp; Timeline</strong> to
-            automatically populate the chronological sequence (interleaving exact, approximate, and
-            interval timestamps strictly in chronological order).
-          </p>
-        ) : (
           <div className="overflow-x-auto">
             <svg viewBox="0 0 880 226" className="w-full min-w-[680px] h-auto">
               <defs>
@@ -960,7 +857,6 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
               })}
 
               {(() => {
-                // 6 staggered tiers alternating above (82, 58, 34) and below (158, 182, 206) so dense clusters never collide
                 const laneY = [82, 158, 58, 182, 34, 206];
                 const lanesLastRight = laneY.map(() => -Infinity);
                 return timedEvents.map((ev) => {
@@ -1010,7 +906,9 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                         cx={x}
                         cy="112"
                         r="4.5"
-                        fill={isApprox ? "#FFFFFF" : ev.is_unresolved_window ? "#92400E" : "#1E3A5F"}
+                        fill={
+                          isApprox ? "#FFFFFF" : ev.is_unresolved_window ? "#92400E" : "#1E3A5F"
+                        }
                         stroke={isApprox ? "#92400E" : "#FFFFFF"}
                         strokeWidth={isApprox ? "2" : "1.5"}
                       />
@@ -1031,91 +929,76 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
               })()}
             </svg>
           </div>
-        )}
-      </div>
-
-      {/* 2-Column Editorial Split: Chronological Event Sequence + Structured Case Context */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-7 bg-white border border-[#E2DFD7]">
-          <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21]">
-              Chronological Event Sequence ({workspace.timeline.length})
-            </h3>
-            <span className="font-mono text-[10px] text-[#525B6B]">
-              True chronological order (exact, approximate &amp; interval interleaved)
-            </span>
-          </div>
-          <div className="divide-y divide-[#ECE9E2]">
-            {workspace.timeline.length === 0 ? (
-              <div className="p-6 text-[13px] text-[#525B6B]">
-                No chronological events recorded yet.
-              </div>
-            ) : (
-              workspace.timeline.map((ev) => (
-                <div
-                  key={ev.ref}
-                  className={`p-4 flex items-start gap-4 ${
-                    ev.is_unresolved_window ? "hatch-unresolved" : "bg-white"
-                  }`}
-                >
-                  <div className="w-36 shrink-0 space-y-1">
-                    <div className="font-mono text-[12px] font-semibold tabular-nums text-[#171A21]">
-                      {ev.time_label}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <RefLink refId={ev.ref} onInspect={onInspectRef} />
-                      <span
-                        className={`px-1 py-0.5 font-mono text-[9.5px] uppercase border ${
-                          ev.precision === "approximate"
-                            ? "bg-[#FCF8EE] text-[#92400E] border-[#92400E]/30"
-                            : ev.precision === "interval"
-                            ? "bg-[#F5F3EE] text-[#525B6B] border-[#D4D0C5]"
-                            : "bg-[#F3F6FA] text-[#1E3A5F] border-[#1E3A5F]/25"
-                        }`}
-                      >
-                        {ev.precision}
-                      </span>
-                    </div>
-                    <div className="font-mono text-[9.5px] uppercase tracking-[0.04em] text-[#525B6B]">
-                      {formatRoleBadge(ev.event_time_role ?? undefined)}
-                    </div>
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-[13px] text-[#171A21] leading-relaxed">{ev.description}</p>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#525B6B]">
-                      {ev.attribution && <span>Attribution: {ev.attribution}</span>}
-                      {ev.source_ref && (
-                        <span>
-                          Source: <RefLink refId={ev.source_ref} onInspect={onInspectRef} />
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
         </div>
+      )}
 
-        {/* Structured Case Context with inline Verify / Edit / Withdraw */}
-        <div className="lg:col-span-5 space-y-6">
-          <div className="bg-white border border-[#E2DFD7]">
-            <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex items-center justify-between gap-2">
-              <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21]">
-                Case Context ({activeContext.length})
-              </h3>
+      {/* 2-Column Split: Event Sequence + Key Facts & Statements */}
+      {!isEmptyChronology && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 bg-white border border-[#E2DFD7]">
+            <div className="px-5 py-3.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
+                Chronological Events ({workspace.timeline.length})
+              </h2>
+            </div>
+            <div className="divide-y divide-[#ECE9E2]">
+              {workspace.timeline.length === 0 ? (
+                <div className="p-6 text-xs text-[#525B6B]">No dated events found yet.</div>
+              ) : (
+                workspace.timeline.map((ev) => (
+                  <div
+                    key={ev.ref}
+                    className={`p-4 flex items-start gap-4 ${
+                      ev.is_unresolved_window ? "hatch-unresolved" : "bg-white"
+                    }`}
+                  >
+                    <div className="w-32 shrink-0 space-y-0.5">
+                      <div className="font-mono text-xs font-semibold tabular-nums text-[#171A21]">
+                        {ev.precision === "approximate" && !ev.time_label.startsWith("~")
+                          ? `~ ${ev.time_label}`
+                          : ev.time_label}
+                      </div>
+                      <div className="text-[11px] text-[#525B6B]">
+                        {ev.precision === "approximate" ? (
+                          <span className="text-[#92400E]">Approximate</span>
+                        ) : ev.precision === "interval" ? (
+                          <span>Time window</span>
+                        ) : (
+                          <span>Exact</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-[13px] text-[#171A21] leading-relaxed">{ev.description}</p>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#525B6B]">
+                        {ev.attribution && <span>{ev.attribution}</span>}
+                        {ev.attribution && ev.source_ref && <span>·</span>}
+                        {ev.source_ref && <RefLink refId={ev.source_ref} onInspect={onInspectRef} />}
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Key Facts & Statements */}
+          <div className="lg:col-span-5 bg-white border border-[#E2DFD7]">
+            <div className="px-5 py-3.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
+                Key Facts &amp; Statements ({activeContext.length})
+              </h2>
               <button
                 type="button"
                 onClick={() => setShowManualCtx((s) => !s)}
-                className="text-[11px] font-mono text-[#1E3A5F] hover:underline cursor-pointer"
+                className="text-xs text-[#1E3A5F] hover:underline cursor-pointer"
               >
-                + Add Entry
+                + Add
               </button>
             </div>
 
-            {/* Category filter strip */}
             {activeContext.length > 0 && (
-              <div className="px-4 py-2 border-b border-[#ECE9E2] bg-[#FAF9F6] flex flex-wrap gap-1.5">
+              <div className="px-4 py-2 border-b border-[#ECE9E2] bg-[#FAF9F6] flex flex-wrap gap-1">
                 {(
                   [
                     ["all", `All (${activeContext.length})`],
@@ -1125,19 +1008,15 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                     ],
                     [
                       "observation",
-                      `Obs (${activeContext.filter((c) => c.category === "observation").length})`,
+                      `Observed (${activeContext.filter((c) => c.category === "observation").length})`,
                     ],
                     [
                       "uncertainty",
-                      `Uncertainties (${activeContext.filter((c) => c.category === "uncertainty").length})`,
-                    ],
-                    [
-                      "temporal_information",
-                      `Temporal (${activeContext.filter((c) => c.category === "temporal_information").length})`,
+                      `Uncertain (${activeContext.filter((c) => c.category === "uncertainty").length})`,
                     ],
                     [
                       "evidence_access",
-                      `Scene/Evid (${
+                      `Scene (${
                         activeContext.filter((c) =>
                           [
                             "physical_evidence_note",
@@ -1154,7 +1033,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                     key={key}
                     type="button"
                     onClick={() => setContextFilter(key)}
-                    className={`px-2 py-0.5 text-[10.5px] font-mono border cursor-pointer transition-colors ${
+                    className={`px-2 py-0.5 text-[10.5px] border cursor-pointer transition-colors rounded-[2px] ${
                       contextFilter === key
                         ? "bg-[#1E3A5F] text-white border-[#1E3A5F]"
                         : "bg-white text-[#525B6B] border-[#E2DFD7] hover:text-[#171A21]"
@@ -1175,72 +1054,49 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                   <select
                     value={manualCategory}
                     onChange={(e) => setManualCategory(e.target.value)}
-                    className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
+                    className="px-2 py-1.5 text-xs bg-white border border-[#D4D0C5] rounded-[2px]"
                   >
-                    {CONTEXT_CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        {c.replace(/_/g, " ")}
+                    {CATEGORY_OPTIONS.map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
                       </option>
                     ))}
                   </select>
-                  {workspace.notes.length > 0 ? (
-                    <select
-                      value={manualSourceRef}
-                      onChange={(e) => setManualSourceRef(e.target.value)}
-                      className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
-                    >
-                      {workspace.notes.map((n) => (
-                        <option key={n.ref} value={n.ref}>
-                          {n.ref}
-                        </option>
-                      ))}
-                      <option value="investigator_entry">Direct investigator entry</option>
-                    </select>
-                  ) : (
-                    <input
-                      value={manualSourceRef}
-                      onChange={(e) => setManualSourceRef(e.target.value)}
-                      placeholder="Source ref (optional)"
-                      className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
-                    />
-                  )}
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={manualAttribution}
-                    onChange={(e) => setManualAttribution(e.target.value)}
-                    placeholder="Attribution / Speaker"
-                    className="px-2 py-1 text-[11px] bg-white border border-[#E2DFD7] rounded-[2px]"
-                  />
                   <input
                     value={manualTemporal}
                     onChange={(e) => setManualTemporal(e.target.value)}
-                    placeholder="Time expr (e.g. Approx. 20:50)"
-                    className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
+                    placeholder="Time (optional)"
+                    className="px-2 py-1.5 text-xs font-mono bg-white border border-[#D4D0C5] rounded-[2px]"
                   />
                 </div>
+                <input
+                  value={manualAttribution}
+                  onChange={(e) => setManualAttribution(e.target.value)}
+                  placeholder="Source / speaker"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5] rounded-[2px]"
+                />
                 <textarea
                   value={manualContent}
                   onChange={(e) => setManualContent(e.target.value)}
                   rows={2}
                   required
-                  placeholder="Verified investigative fact, witness statement, or open uncertainty..."
-                  className="w-full px-2.5 py-1.5 text-[12px] bg-white border border-[#E2DFD7] rounded-[2px]"
+                  placeholder="Fact, witness statement, or open uncertainty..."
+                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5] rounded-[2px]"
                 />
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => setShowManualCtx(false)}
-                    className="px-2.5 py-1 text-[11px] border border-[#E2DFD7] bg-white rounded-[2px] cursor-pointer"
+                    className="px-2.5 py-1 text-xs text-[#525B6B] cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={busy}
-                    className="px-3 py-1 text-[11px] font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
+                    className="px-3 py-1 text-xs font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
                   >
-                    Save Verified Entry
+                    Save
                   </button>
                 </div>
               </form>
@@ -1248,50 +1104,41 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
 
             <div className="divide-y divide-[#ECE9E2] max-h-[540px] overflow-y-auto">
               {filteredContext.length === 0 ? (
-                <div className="p-5 text-[12px] text-[#525B6B]">
-                  {activeContext.length === 0
-                    ? "No structured case context yet. Click Extract Context & Timeline on any field note to auto-populate."
-                    : "No entries match this category filter."}
-                </div>
+                <div className="p-5 text-xs text-[#525B6B]">No entries match this filter.</div>
               ) : (
                 filteredContext.map((ctx) => {
-                  const ver = formatVerificationLabel(ctx.verification_status);
+                  const isVerified =
+                    ctx.verification_status === "investigator_reviewed" ||
+                    ctx.verification_status === "corroborated";
                   const isEditing = editingCtxId === ctx.context_id;
                   return (
                     <div key={ctx.context_id} className="p-3.5 space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                        <div className="flex items-center gap-2">
                           <span
-                            className={`font-mono text-[9.5px] uppercase px-1.5 py-0.5 border ${
+                            className={`font-medium ${
                               ctx.category === "uncertainty"
-                                ? "bg-[#FCF8EE] border-[#92400E]/35 text-[#92400E]"
-                                : "bg-[#FAF9F6] border-[#E2DFD7] text-[#1E3A5F]"
+                                ? "text-[#92400E]"
+                                : "text-[#1E3A5F]"
                             }`}
                           >
-                            {ctx.category.replace(/_/g, " ")}
+                            {formatCategoryLabel(ctx.category)}
                           </span>
-                          <span className={`font-mono text-[9.5px] uppercase px-1.5 py-0.5 border ${ver.className}`}>
-                            {ver.label}
-                          </span>
+                          {isVerified && (
+                            <span className="inline-flex items-center gap-0.5 text-[#2E5E4E]">
+                              <CheckCircle2 className="w-3 h-3" /> Verified
+                            </span>
+                          )}
                         </div>
-                        <div className="flex items-center gap-2">
-                          <RefLink refId={ctx.source_ref} onInspect={onInspectRef} />
-                          {ctx.verification_status !== "corroborated" && (
+                        <div className="flex items-center gap-2.5 text-[#525B6B]">
+                          {!isVerified && (
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => handleVerifyContext(ctx)}
-                              title={
-                                ctx.verification_status === "investigator_reviewed"
-                                  ? "Mark corroborated"
-                                  : "Verify extracted record"
-                              }
-                              className="inline-flex items-center gap-0.5 text-[10px] font-mono text-[#2E5E4E] hover:underline cursor-pointer disabled:opacity-50"
+                              className="text-[#2E5E4E] hover:underline cursor-pointer"
                             >
-                              <CheckCircle2 className="w-3 h-3" />
-                              {ctx.verification_status === "investigator_reviewed"
-                                ? "Corroborate"
-                                : "Verify"}
+                              Verify
                             </button>
                           )}
                           <button
@@ -1300,17 +1147,17 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                             onClick={() =>
                               isEditing ? setEditingCtxId(null) : startEditContext(ctx)
                             }
-                            className="text-[10px] font-mono text-[#1E3A5F] hover:underline cursor-pointer disabled:opacity-50"
+                            className="hover:text-[#1E3A5F] cursor-pointer"
                           >
                             {isEditing ? "Close" : "Edit"}
                           </button>
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => handleWithdrawContext(ctx.context_id)}
-                            className="text-[10px] font-mono text-[#991B1B] hover:underline cursor-pointer disabled:opacity-50"
+                            onClick={() => handleRemoveContext(ctx.context_id)}
+                            className="hover:text-[#991B1B] cursor-pointer"
                           >
-                            Withdraw
+                            Remove
                           </button>
                         </div>
                       </div>
@@ -1321,38 +1168,38 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                             <select
                               value={editCtxCategory}
                               onChange={(e) => setEditCtxCategory(e.target.value)}
-                              className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7]"
+                              className="px-2 py-1 text-xs bg-white border border-[#D4D0C5]"
                             >
-                              {CONTEXT_CATEGORIES.map((cat) => (
-                                <option key={cat} value={cat}>
-                                  {cat.replace(/_/g, " ")}
+                              {CATEGORY_OPTIONS.map((cat) => (
+                                <option key={cat.value} value={cat.value}>
+                                  {cat.label}
                                 </option>
                               ))}
                             </select>
                             <input
                               value={editCtxTemporal}
                               onChange={(e) => setEditCtxTemporal(e.target.value)}
-                              placeholder="Temporal expression"
-                              className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7]"
+                              placeholder="Time"
+                              className="px-2 py-1 text-xs font-mono bg-white border border-[#D4D0C5]"
                             />
                           </div>
                           <input
                             value={editCtxAttribution}
                             onChange={(e) => setEditCtxAttribution(e.target.value)}
-                            placeholder="Attribution / Speaker"
-                            className="w-full px-2 py-1 text-[11px] bg-white border border-[#E2DFD7]"
+                            placeholder="Speaker / source"
+                            className="w-full px-2 py-1 text-xs bg-white border border-[#D4D0C5]"
                           />
                           <textarea
                             value={editCtxContent}
                             onChange={(e) => setEditCtxContent(e.target.value)}
                             rows={2}
-                            className="w-full px-2 py-1 text-[12px] bg-white border border-[#E2DFD7]"
+                            className="w-full px-2 py-1 text-xs bg-white border border-[#D4D0C5]"
                           />
                           <div className="flex justify-end gap-1.5">
                             <button
                               type="button"
                               onClick={() => setEditingCtxId(null)}
-                              className="px-2 py-0.5 text-[10.5px] border border-[#E2DFD7] bg-white cursor-pointer"
+                              className="px-2 py-1 text-xs text-[#525B6B] cursor-pointer"
                             >
                               Cancel
                             </button>
@@ -1360,9 +1207,9 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                               type="button"
                               disabled={busy}
                               onClick={() => handleSaveContextEdit(ctx.context_id)}
-                              className="px-2.5 py-0.5 text-[10.5px] font-mono bg-[#1E3A5F] text-white cursor-pointer"
+                              className="px-2.5 py-1 text-xs font-medium bg-[#1E3A5F] text-white cursor-pointer rounded-[2px]"
                             >
-                              Save &amp; Verify
+                              Save
                             </button>
                           </div>
                         </div>
@@ -1371,14 +1218,19 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                           <p className="text-[12.5px] text-[#171A21] leading-relaxed">
                             {ctx.content}
                           </p>
-                          <div className="text-[11px] font-mono text-[#525B6B] flex flex-wrap gap-3">
+                          <div className="text-[11px] text-[#525B6B] flex flex-wrap items-center gap-2">
                             <span>{ctx.attribution}</span>
                             {ctx.temporal_expression && (
-                              <span>
-                                Time: {ctx.temporal_expression}
-                                {ctx.temporal_precision === "approximate" ? " (approx)" : ""}
-                              </span>
+                              <>
+                                <span>·</span>
+                                <span className="font-mono">
+                                  {ctx.temporal_precision === "approximate" ? "~ " : ""}
+                                  {ctx.temporal_expression.replace("T", " ")}
+                                </span>
+                              </>
                             )}
+                            <span>·</span>
+                            <RefLink refId={ctx.source_ref} onInspect={onInspectRef} />
                           </div>
                         </>
                       )}
@@ -1389,9 +1241,8 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
             </div>
           </div>
         </div>
-      </div>
+      )}
 
-      {/* When timeline already exists, render Field Notes cleanly below */}
       {!isEmptyChronology && renderFieldNotesSection()}
     </div>
   );

@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api.ts";
 import type {
   CaseWorkspacePayload,
-  MultiphotoSummaryDTO,
   WorkspaceActionCue,
   WorkspaceTab,
 } from "../types.ts";
@@ -19,7 +18,6 @@ import {
   Loader2,
   Plus,
   Ruler,
-  ShieldAlert,
   Sliders,
   Sparkles,
 } from "lucide-react";
@@ -53,10 +51,6 @@ interface PlacedSvgLabel extends SvgLabelItem {
   needsLeader: boolean;
 }
 
-/**
- * Deterministic collision-free label placement for the 2D architectural floorplan.
- * Ensures exhibit markers and coordinate tags never overlap each other or clip outside bounds.
- */
 function placeNonOverlappingSvgLabels(
   items: SvgLabelItem[],
   bounds: { minX: number; minY: number; maxX: number; maxY: number }
@@ -105,7 +99,8 @@ function placeNonOverlappingSvgLabels(
       const cx = Math.max(bounds.minX, Math.min(bounds.maxX - item.width, candX));
       const cy = Math.max(bounds.minY, Math.min(bounds.maxY - item.height, candY));
 
-      let penalty = Math.hypot(cx + item.width / 2 - item.anchorX, cy + item.height / 2 - item.anchorY) * 0.2;
+      let penalty =
+        Math.hypot(cx + item.width / 2 - item.anchorX, cy + item.height / 2 - item.anchorY) * 0.2;
       if (Math.abs(cx - candX) > 2 || Math.abs(cy - candY) > 2) penalty += 25;
 
       for (const prev of placed) {
@@ -113,7 +108,6 @@ function placeNonOverlappingSvgLabels(
           penalty += 1000;
         }
       }
-      // Avoid sitting directly on top of another exhibit anchor point
       for (const other of items) {
         if (other.id === item.id) continue;
         if (
@@ -134,7 +128,10 @@ function placeNonOverlappingSvgLabels(
       }
     }
 
-    const dist = Math.hypot(bestX + item.width / 2 - item.anchorX, bestY + item.height / 2 - item.anchorY);
+    const dist = Math.hypot(
+      bestX + item.width / 2 - item.anchorX,
+      bestY + item.height / 2 - item.anchorY
+    );
     placed.push({
       ...item,
       x: bestX,
@@ -168,14 +165,12 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [generatingAutoMap, setGeneratingAutoMap] = useState(false);
 
-  // One-click Automatic 2D Map optional scale inputs (empty = honest unscaled)
+  // Optional room dimensions for scaled distances
   const [autoKnownWidth, setAutoKnownWidth] = useState("");
   const [autoKnownLength, setAutoKnownLength] = useState("");
 
-  // Optional Manual Adjustments accordion (collapsed by default for clean primary workflow)
+  // Optional Adjustments drawer (collapsed by default)
   const [showManualPanel, setShowManualPanel] = useState(false);
-
-  // Create manual plane form (inside manual adjustments)
   const [showCreatePlane, setShowCreatePlane] = useState(false);
   const [newPlaneName, setNewPlaneName] = useState("");
   const [newPlaneSurface, setNewPlaneSurface] = useState("floor");
@@ -186,7 +181,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
   const [newPlaneL, setNewPlaneL] = useState("3.0");
   const [newPlaneAspect, setNewPlaneAspect] = useState("1.33");
 
-  // Interactive 4-point control points on source photo canvas
+  // Interactive 4-point corners
   const [controlPoints, setControlPoints] = useState<
     Array<{ label: string; u: number; v: number }>
   >([
@@ -196,38 +191,22 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     { label: "BL", u: 42, v: 428 },
   ]);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
-  const [hoverPhotoUv, setHoverPhotoUv] = useState<{ u: number; v: number } | null>(null);
 
-  // Checkpoint draft point
-  const [cpUv, setCpUv] = useState<{ u: number; v: number } | null>(null);
-  const [cpX, setCpX] = useState("2.0");
-  const [cpY, setCpY] = useState("1.5");
-  const [cpLabel, setCpLabel] = useState("CP-1");
-
-  // Position evidence form
+  // Reposition / Off-floor controls
   const [posEvidenceRef, setPosEvidenceRef] = useState<string>(workspace.evidence[0]?.ref ?? "");
-  const [posMethod, setPosMethod] = useState<"contact_point" | "mask_centroid" | "manual">(
-    "contact_point"
-  );
   const [posUv, setPosUv] = useState<{ u: number; v: number } | null>(null);
-  const [posPlaneConfirmed, setPosPlaneConfirmed] = useState(true);
   const [offPlaneReason, setOffPlaneReason] = useState("");
   const [showOffPlane, setShowOffPlane] = useState(false);
 
-  // Measure form
+  // Custom distance check
   const [measurePosA, setMeasurePosA] = useState("");
   const [measurePosB, setMeasurePosB] = useState("");
-  const [sigmaCtrl, setSigmaCtrl] = useState("2.0");
-  const [sigmaPos, setSigmaPos] = useState("2.5");
-  const [mcSamples, setMcSamples] = useState("1000");
 
-  // Canvas & image loading
+  // Canvas & image
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const photoImgRef = useRef<HTMLImageElement | null>(null);
   const [imgLoadedVersion, setImgLoadedVersion] = useState(0);
-  const [multiphoto, setMultiphoto] = useState<MultiphotoSummaryDTO | null>(null);
 
-  // Sync defaults when switching cases
   useEffect(() => {
     setSelectedPlaneId((prev) =>
       workspace.planes.some((p) => p.plane.plane_id === prev)
@@ -307,7 +286,14 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     return workspace.auto_spatial_metadata[activePlane.plane.plane_id] ?? null;
   }, [activePlane, workspace.auto_spatial_metadata]);
 
-  // Sync control points from calibration when switching plane/photo
+  // Pre-fill dimension inputs when switching to an already scaled floorplan
+  useEffect(() => {
+    if (activePlaneRev?.calibration_state === "metric_calibrated") {
+      if (activePlaneRev.width_m) setAutoKnownWidth(String(activePlaneRev.width_m));
+      if (activePlaneRev.length_m) setAutoKnownLength(String(activePlaneRev.length_m));
+    }
+  }, [activePlaneRev?.plane_revision_id]);
+
   useEffect(() => {
     if (activeCalRev && activeCalRev.control_points.length === 4) {
       setControlPoints(
@@ -329,33 +315,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     }
   }, [activeCalRev?.revision.calibration_revision_id, activePhoto?.photo_id]);
 
-  // Fetch multi-photo reconciliation summary for active plane
-  useEffect(() => {
-    if (!activePlane) {
-      setMultiphoto(null);
-      return;
-    }
-    let cancelled = false;
-    api
-      .getPlaneMultiphoto(workspace.case.case_id, activePlane.plane.plane_id)
-      .then((res) => {
-        if (!cancelled) setMultiphoto(res);
-      })
-      .catch(() => {
-        if (!cancelled) setMultiphoto(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    workspace.case.case_id,
-    activePlane?.plane.plane_id,
-    workspace.calibrations.length,
-    workspace.positions.length,
-    workspace.case.source_fingerprint_sha256,
-  ]);
-
-  // Positions on this plane (including geometry_type and footprint polygon)
   const planePositions = useMemo(() => {
     if (!activePlane) return [];
     const list: Array<{
@@ -370,20 +329,15 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
       photoId: string;
       unit: string;
       status: string;
-      method: string;
       geometryType: "point" | "line" | "polygon" | "footprint";
       footprintPolygon: Array<[number, number]>;
       offPlane: boolean;
       offPlaneReason: string | null;
-      isExported: boolean;
     }> = [];
     for (const p of workspace.positions) {
       const cur = p.revisions.find((r) => r.status.is_current);
       if (!cur || cur.revision.plane_id !== activePlane.plane.plane_id) continue;
       const ev = workspace.evidence.find((e) => e.ref === cur.revision.evidence_id);
-      const exported =
-        workspace.export_selections[cur.revision.evidence_id]?.position_revision_id ===
-        cur.revision.position_revision_id;
       list.push({
         posRevId: cur.revision.position_revision_id,
         positionId: cur.revision.position_id,
@@ -396,16 +350,14 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
         photoId: cur.revision.photo_id,
         unit: cur.revision.unit,
         status: cur.revision.confirmation_status,
-        method: cur.revision.positioning_method,
         geometryType: cur.revision.geometry_type ?? "point",
         footprintPolygon: cur.revision.plane_geometry ?? [],
         offPlane: cur.revision.off_plane_flag,
         offPlaneReason: cur.revision.off_plane_reason,
-        isExported: exported,
       });
     }
     return list;
-  }, [workspace.positions, workspace.evidence, workspace.export_selections, activePlane]);
+  }, [workspace.positions, workspace.evidence, activePlane]);
 
   const confirmedOnPlanePositions = useMemo(
     () => planePositions.filter((p) => p.status === "confirmed" && !p.offPlane),
@@ -434,7 +386,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     }
   }, [confirmedOnPlanePositions]);
 
-  // Deduplicated pairwise measurements for active plane
   const planeMeasurements = useMemo(() => {
     if (!activePlane) return [];
     const seenPairs = new Set<string>();
@@ -456,7 +407,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     return list;
   }, [workspace.measurements, activePlane, planePositions]);
 
-  // Load source image into HTMLImageElement
   useEffect(() => {
     if (!activePhoto) {
       photoImgRef.current = null;
@@ -471,7 +421,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     img.src = activePhoto.image_url;
   }, [activePhoto?.image_url]);
 
-  // Draw interactive source photo canvas (when manual adjustments are open or always in side panel)
   useEffect(() => {
     const canvas = canvasRef.current;
     const img = photoImgRef.current;
@@ -494,21 +443,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
       ctx.fillRect(0, 0, w, h);
     }
 
-    // Horizon line indicator when auto-map estimated a horizon
-    if (activeAutoMeta && Number.isFinite(activeAutoMeta.horizon_v)) {
-      const hy = Math.round(activeAutoMeta.horizon_v);
-      ctx.save();
-      ctx.strokeStyle = "rgba(146, 64, 14, 0.55)";
-      ctx.setLineDash([6, 4]);
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(0, hy);
-      ctx.lineTo(w, hy);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Draw detection boxes if enabled
     if (showMasks) {
       const photoDets = workspace.detections.filter((d) => d.photo_id === activePhoto.photo_id);
       for (const det of photoDets) {
@@ -516,21 +450,20 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
         const [x1, y1, x2, y2] = det.bbox_xyxy;
         ctx.save();
         ctx.strokeStyle = det.disposition === "confirmed" ? "#1E3A5F" : "#92400E";
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.5;
         if (det.disposition !== "confirmed") ctx.setLineDash([4, 3]);
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
         ctx.restore();
       }
     }
 
-    // Draw calibration floor quad
     if (controlPoints.length === 4) {
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(controlPoints[0].u, controlPoints[0].v);
       for (let i = 1; i < 4; i++) ctx.lineTo(controlPoints[i].u, controlPoints[i].v);
       ctx.closePath();
-      ctx.fillStyle = "rgba(30, 58, 95, 0.11)";
+      ctx.fillStyle = "rgba(30, 58, 95, 0.1)";
       ctx.fill();
       ctx.strokeStyle = "#1E3A5F";
       ctx.lineWidth = 2;
@@ -545,52 +478,16 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
           ctx.lineWidth = 2;
           ctx.strokeStyle = "#FFFFFF";
           ctx.stroke();
-
-          ctx.font = "600 11px 'IBM Plex Mono', monospace";
-          const lx = pt.u > w - 42 ? pt.u - 30 : pt.u + 10;
-          const ly = pt.v < 24 ? pt.v + 16 : pt.v - 8;
-          ctx.fillStyle = "rgba(23,26,33,0.86)";
-          ctx.fillRect(lx - 3, ly - 11, 24, 14);
-          ctx.fillStyle = "#FFFFFF";
-          ctx.fillText(pt.label, lx, ly);
         });
       }
       ctx.restore();
     }
 
-    // Existing checkpoints
-    if (activeCalRev) {
-      for (const cp of activeCalRev.checkpoints) {
-        ctx.save();
-        ctx.translate(cp.image_u, cp.image_v);
-        ctx.rotate(Math.PI / 4);
-        ctx.fillStyle = "#2E5E4E";
-        ctx.fillRect(-5, -5, 10, 10);
-        ctx.strokeStyle = "#FFFFFF";
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(-5, -5, 10, 10);
-        ctx.restore();
-      }
-    }
-
-    if (mode === "checkpoint" && cpUv && showManualPanel) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cpUv.u, cpUv.v, 6, 0, Math.PI * 2);
-      ctx.fillStyle = "#2E5E4E";
-      ctx.fill();
-      ctx.strokeStyle = "#FFFFFF";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Draw positioned evidence anchors on this photo
     for (const pos of planePositions.filter((p) => p.photoId === activePhoto.photo_id)) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(pos.u, pos.v, 6, 0, Math.PI * 2);
-      ctx.fillStyle = pos.offPlane ? "#92400E" : pos.status === "confirmed" ? "#991B1B" : "#1E3A5F";
+      ctx.fillStyle = pos.offPlane ? "#92400E" : "#991B1B";
       ctx.fill();
       ctx.strokeStyle = "#FFFFFF";
       ctx.lineWidth = 2;
@@ -620,58 +517,16 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
       ctx.stroke();
       ctx.restore();
     }
-
-    // 2.5x magnifier loupe while dragging
-    if (dragIdx !== null && img && showManualPanel) {
-      const pt = controlPoints[dragIdx];
-      const r = 46;
-      const cx = pt.u < w / 2 ? w - r - 14 : r + 14;
-      const cy = r + 14;
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.clip();
-      const zoom = 2.5;
-      const srcSize = (r * 2) / zoom;
-      ctx.drawImage(
-        img,
-        pt.u - srcSize / 2,
-        pt.v - srcSize / 2,
-        srcSize,
-        srcSize,
-        cx - r,
-        cy - r,
-        r * 2,
-        r * 2
-      );
-      ctx.strokeStyle = "#991B1B";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(cx - r, cy);
-      ctx.lineTo(cx + r, cy);
-      ctx.moveTo(cx, cy - r);
-      ctx.lineTo(cx, cy + r);
-      ctx.stroke();
-      ctx.restore();
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.strokeStyle = "#171A21";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    }
   }, [
     activePhoto,
     imgLoadedVersion,
     controlPoints,
     dragIdx,
     mode,
-    cpUv,
     posUv,
     showMasks,
     showManualPanel,
     planePositions,
-    activeCalRev,
-    activeAutoMeta,
     workspace.detections,
   ]);
 
@@ -695,17 +550,14 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
         (cp) => Math.hypot(cp.u - pt.u, cp.v - pt.v) < 18
       );
       if (found >= 0) setDragIdx(found);
-    } else if (mode === "checkpoint") {
-      setCpUv(pt);
     } else if (mode === "position") {
       setPosUv(pt);
     }
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const pt = toPhotoCoords(e);
-    setHoverPhotoUv(pt);
     if (dragIdx !== null && mode === "calibrate" && showManualPanel) {
+      const pt = toPhotoCoords(e);
       setControlPoints((prev) =>
         prev.map((cp, i) => (i === dragIdx ? { ...cp, u: pt.u, v: pt.v } : cp))
       );
@@ -716,20 +568,22 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     setDragIdx(null);
   };
 
-  // PRIMARY WORKFLOW: One-click Automatic 2D Floorplan Generation
-  const handleGenerateAutoMap = async () => {
+  const handleGenerateFloorplan = async () => {
     if (!activePhoto) {
-      onError("Upload a scene photograph first before generating a 2D map.");
+      onError("Upload a scene photo first.");
       return;
     }
     const wNum = autoKnownWidth.trim() ? Number(autoKnownWidth) : null;
     const lNum = autoKnownLength.trim() ? Number(autoKnownLength) : null;
-    if ((wNum !== null && (!Number.isFinite(wNum) || wNum <= 0)) || (lNum !== null && (!Number.isFinite(lNum) || lNum <= 0))) {
-      onError("Optional room dimensions must be positive numbers in meters.");
+    if (
+      (wNum !== null && (!Number.isFinite(wNum) || wNum <= 0)) ||
+      (lNum !== null && (!Number.isFinite(lNum) || lNum <= 0))
+    ) {
+      onError("Room dimensions must be positive numbers in meters.");
       return;
     }
     if ((wNum !== null && lNum === null) || (wNum === null && lNum !== null)) {
-      onError("Enter both width and length in meters for metric scale, or leave both blank for an unscaled map.");
+      onError("Enter both width and length in meters, or leave both blank.");
       return;
     }
 
@@ -743,21 +597,16 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
       });
       await onRefresh();
       setSelectedPlaneId(res.plane_id);
-      const scaleDesc =
-        res.calibration_state === "metric_calibrated"
-          ? `Metric (${wNum?.toFixed(2)} m × ${lNum?.toFixed(2)} m)`
-          : "Unscaled (relative proportions)";
       const mappedArr = res.mapped_exhibits as Array<{ placement_status?: string }>;
       const onPlaneCount = mappedArr.filter((m) => m.placement_status === "mapped").length;
       const offPlaneCount = mappedArr.filter((m) => m.placement_status !== "mapped").length;
-      const offNote =
-        offPlaneCount > 0 ? ` · ${offPlaneCount} elevated/off-plane exhibit(s) flagged` : "";
-      const measNote =
-        res.auto_measurements.length > 0
-          ? ` · ${res.auto_measurements.length} pairwise distance(s) computed`
-          : "";
+      const offText = offPlaneCount > 0 ? ` · ${offPlaneCount} elevated item(s) listed separately` : "";
       onNotify(
-        `Generated 2D floorplan from ${activePhoto.ref} (${scaleDesc}) · ${onPlaneCount} floor-resting exhibit(s) projected${offNote}${measNote}.`
+        `Floorplan updated (${
+          res.calibration_state === "metric_calibrated"
+            ? `${wNum?.toFixed(2)} m × ${lNum?.toFixed(2)} m`
+            : "unscaled"
+        }) · ${onPlaneCount} exhibit(s) mapped${offText}.`
       );
     } catch (err) {
       onError((err as Error).message);
@@ -786,7 +635,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
       setNewPlaneName("");
       await onRefresh();
       if (res?.plane?.plane_id) setSelectedPlaneId(res.plane.plane_id);
-      onNotify("Manual reference plane registered.");
+      onNotify("Custom surface added.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -794,7 +643,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     }
   };
 
-  const handleDraftCalibration = async () => {
+  const handleUpdateCorners = async () => {
     if (!activePlane || !activePhoto || !activePlaneRev) return;
     setBusy(true);
     try {
@@ -812,7 +661,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
         [targetW, targetL],
         [0, targetL],
       ];
-      await api.createCalibrationDraft(workspace.case.case_id, {
+      const draft = (await api.createCalibrationDraft(workspace.case.case_id, {
         photo_id: activePhoto.photo_id,
         plane_id: activePlane.plane.plane_id,
         method: "four_point",
@@ -823,73 +672,16 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
           y: rectXY[idx]?.[1] ?? 0,
           label: cp.label,
         })),
-      });
+      })) as { revision?: { calibration_revision_id?: string } };
+      if (draft?.revision?.calibration_revision_id) {
+        await api.confirmCalibration(
+          workspace.case.case_id,
+          draft.revision.calibration_revision_id,
+          { allow_unverified: true }
+        );
+      }
       await onRefresh();
-      onNotify("Draft homography computed.");
-    } catch (err) {
-      onError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAddCheckpoint = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeCalRev || !cpUv) return;
-    setBusy(true);
-    try {
-      await api.addCheckpoint(workspace.case.case_id, activeCalRev.revision.calibration_revision_id, {
-        u: cpUv.u,
-        v: cpUv.v,
-        x: Number(cpX),
-        y: Number(cpY),
-        label: cpLabel.trim() || "CP",
-      });
-      setCpUv(null);
-      await onRefresh();
-      onNotify("Independent checkpoint recorded and RMSE updated.");
-    } catch (err) {
-      onError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleConfirmCalibration = async () => {
-    if (!activeCalRev) return;
-    setBusy(true);
-    try {
-      await api.confirmCalibration(
-        workspace.case.case_id,
-        activeCalRev.revision.calibration_revision_id,
-        { allow_unverified: true }
-      );
-      await onRefresh();
-      onNotify("Calibration confirmed.");
-    } catch (err) {
-      onError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSuggestAnchor = async () => {
-    if (!activePhoto || !activeCalRev || !posEvidenceRef) {
-      onError("Generate or confirm a calibration for this photograph first.");
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await api.suggestPosition(workspace.case.case_id, {
-        evidence_id: posEvidenceRef,
-        photo_id: activePhoto.photo_id,
-        calibration_revision_id: activeCalRev.revision.calibration_revision_id,
-        method: posMethod === "manual" ? "contact_point" : posMethod,
-      });
-      const sug = res.suggestion;
-      setPosUv({ u: sug.u, v: sug.v });
-      setMode("position");
-      onNotify(`Suggested ${sug.method} anchor at (${sug.u.toFixed(1)}, ${sug.v.toFixed(1)}) px.`);
+      onNotify("Floorplan corners updated.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -907,15 +699,15 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
         calibration_revision_id: activeCalRev.revision.calibration_revision_id,
         image_u: posUv.u,
         image_v: posUv.v,
-        positioning_method: posMethod,
-        plane_membership_confirmed: posPlaneConfirmed,
+        positioning_method: "manual",
+        plane_membership_confirmed: true,
       })) as { revision: { position_revision_id: string } };
-      if (posPlaneConfirmed && draft?.revision?.position_revision_id) {
+      if (draft?.revision?.position_revision_id) {
         await api.confirmPosition(workspace.case.case_id, draft.revision.position_revision_id, true);
       }
       setPosUv(null);
       await onRefresh();
-      onNotify(`Evidence ${posEvidenceRef} projected onto floorplan.`);
+      onNotify("Exhibit position updated.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -925,7 +717,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
 
   const handleMarkOffPlane = async () => {
     if (!activePhoto || !activeCalRev || !posEvidenceRef || !offPlaneReason.trim()) {
-      onError("Specify an off-plane justification (e.g., elevated on desk or wall).");
+      onError("Enter where the item is located (e.g., mounted on wall, on desk).");
       return;
     }
     setBusy(true);
@@ -941,7 +733,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
       setOffPlaneReason("");
       setShowOffPlane(false);
       await onRefresh();
-      onNotify(`${posEvidenceRef} recorded as off-plane (excluded from floor projection).`);
+      onNotify("Exhibit marked as off the floor.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -952,7 +744,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
   const handleMeasure = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!measurePosA || !measurePosB || measurePosA === measurePosB) {
-      onError("Select two distinct confirmed on-plane evidence positions.");
+      onError("Choose two different floor exhibits.");
       return;
     }
     setBusy(true);
@@ -962,15 +754,9 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
         position_revision_id_b: measurePosB,
         include_uncertainty: true,
         save: true,
-        uncertainty_config: {
-          sigma_control_px: Number(sigmaCtrl),
-          sigma_position_px: Number(sigmaPos),
-          n_samples: Number(mcSamples),
-          seed: 42,
-        },
       });
       await onRefresh();
-      onNotify("Pairwise metric measurement and Monte Carlo 95% CI updated.");
+      onNotify("Distance calculated.");
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -978,27 +764,10 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
     }
   };
 
-  const handleSelectExport = async (evidenceId: string, posRevId: string) => {
-    setBusy(true);
-    try {
-      await api.selectExportPosition(workspace.case.case_id, {
-        evidence_id: evidenceId,
-        position_revision_id: posRevId,
-      });
-      await onRefresh();
-      onNotify(`Selected ${posRevId} as authoritative export position for ${evidenceId}.`);
-    } catch (err) {
-      onError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // Floorplan SVG coordinate mapping
+  // Floorplan SVG layout
   const planeW = activePlaneRev?.width_m ?? activePlaneRev?.aspect_ratio ?? 1.4;
   const planeL = activePlaneRev?.length_m ?? 1.0;
   const isMetric = activePlaneRev?.calibration_state === "metric_calibrated";
-  const unitLabel = isMetric ? "m" : "rel";
 
   const svgW = 620;
   const svgH = 440;
@@ -1019,16 +788,13 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
   const rectBgUrl =
     activeCalRev?.revision.asset_url ?? activeCalRev?.revision.draft_rectified_url ?? null;
 
-  // Collision-free label placement for on-plane exhibits
   const placedExhibitLabels = useMemo(() => {
     const items: SvgLabelItem[] = planePositions
       .filter((p) => !p.offPlane)
       .map((p) => {
         const tag = p.evidenceRef.replace("evidence.", "");
         const title = `${tag} · ${p.label.slice(0, 18)}`;
-        const subtitle = isMetric
-          ? `(${p.x.toFixed(2)}, ${p.y.toFixed(2)} m)`
-          : `${p.geometryType}`;
+        const subtitle = isMetric ? `(${p.x.toFixed(2)}, ${p.y.toFixed(2)} m)` : "On floor";
         const width = Math.max(82, Math.max(title.length * 6.2, subtitle.length * 5.6) + 12);
         return {
           id: p.posRevId,
@@ -1049,184 +815,146 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
   }, [planePositions, isMetric, planeW, planeL]);
 
   return (
-    <div className="space-y-6">
-      {/* Section Header */}
+    <div className="max-w-[1160px] mx-auto space-y-6">
+      {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E2DFD7] pb-4">
         <div>
-          <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[#525B6B]">
-            03 · Automatic 2D Floorplan &amp; Spatial Reconstruction
+          <h1 className="font-serif text-[26px] font-semibold tracking-tight text-[#171A21]">
+            Floorplan
+          </h1>
+          <p className="text-xs text-[#525B6B] mt-0.5">
+            Generate a top-down 2D room layout from a scene photo and estimate distances between
+            floor-level exhibits.
           </p>
-          <h2 className="font-serif text-[24px] font-semibold tracking-tight text-[#171A21] mt-1">
-            2D Architectural Spatial Map
-          </h2>
         </div>
 
-        {workspace.planes.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Active spatial map"
-              value={activePlane?.plane.plane_id ?? ""}
-              onChange={(e) => setSelectedPlaneId(e.target.value)}
-              className="px-2.5 py-1.5 text-[12px] font-mono bg-white border border-[#E2DFD7] rounded-[2px] text-[#171A21]"
-            >
-              {workspace.planes.map((p) => (
-                <option key={p.plane.plane_id} value={p.plane.plane_id}>
-                  {p.plane.name} (
-                  {p.revisions[p.revisions.length - 1]?.calibration_state === "metric_calibrated"
-                    ? "Metric"
-                    : "Unscaled"}
-                  )
-                </option>
-              ))}
-            </select>
-          </div>
+        {workspace.planes.length > 1 && (
+          <select
+            aria-label="Select floorplan"
+            value={activePlane?.plane.plane_id ?? ""}
+            onChange={(e) => setSelectedPlaneId(e.target.value)}
+            className="px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5] rounded-[2px] text-[#171A21]"
+          >
+            {workspace.planes.map((p) => (
+              <option key={p.plane.plane_id} value={p.plane.plane_id}>
+                {p.plane.name}
+              </option>
+            ))}
+          </select>
         )}
       </div>
 
-      {/* Honest Empty State if No Photos Uploaded */}
       {workspace.photos.length === 0 ? (
-        <div className="bg-white border border-[#E2DFD7] p-8 text-center space-y-4">
+        <div className="bg-white border border-[#E2DFD7] p-8 text-center space-y-3">
           <Compass className="w-6 h-6 mx-auto text-[#525B6B]" />
-          <h3 className="font-serif text-[18px] text-[#171A21]">
-            Scene Photograph Required Before Generating a 2D Map
-          </h3>
-          <p className="text-[13px] text-[#525B6B] max-w-xl mx-auto leading-relaxed">
-            Upload at least one unmodified scene photograph in Plates &amp; Evidence first. Once
-            uploaded, you can generate an automatic 2D architectural floorplan in one click.
+          <h2 className="font-serif text-lg text-[#171A21]">Upload a scene photo first</h2>
+          <p className="text-xs text-[#525B6B] max-w-md mx-auto leading-relaxed">
+            Once you add a scene photo, you can generate a 2D floorplan in one click.
           </p>
           {onNavigate && (
-            <div>
-              <button
-                type="button"
-                onClick={() => onNavigate("plates", "upload-photo")}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer"
-              >
-                Upload Scene Photograph
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate("plates", "upload-photo")}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1E3A5F] text-white hover:bg-[#152B47] cursor-pointer rounded-[2px]"
+            >
+              Upload Photo
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
           )}
         </div>
       ) : (
         <>
-          {/* STREAMLINED PRIMARY WORKFLOW BAR: Select Photo -> Optional Scale -> Click Generate 2D Map */}
-          <div className="bg-white border border-[#1E3A5F]/40 p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="font-mono text-[10.5px] uppercase tracking-[0.1em] text-[#1E3A5F] font-semibold">
-                  One-Click Automatic Floorplan Generator
-                </p>
-                <p className="text-[12.5px] text-[#525B6B] mt-0.5">
-                  Automatically identifies the floor surface, estimates perspective geometry, and
-                  projects confirmed floor-resting exhibits onto a clean 2D map. Leave room
-                  dimensions blank for an honest unscaled map, or enter known width &amp; length to
-                  unlock metric distances.
-                </p>
-              </div>
+          {/* Compact Single-Row Generator Bar */}
+          <div className="bg-white border border-[#E2DFD7] p-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-4">
+              <label className="block text-xs text-[#525B6B] mb-1">Scene Photo</label>
+              <select
+                value={activePhoto?.photo_id ?? ""}
+                onChange={(e) => setSelectedPhotoId(e.target.value)}
+                className="w-full px-2.5 py-2 text-xs bg-white border border-[#D4D0C5] rounded-[2px] text-[#171A21]"
+              >
+                {workspace.photos.map((p, idx) => (
+                  <option key={p.photo_id} value={p.photo_id}>
+                    Photo {idx + 1} · {p.room}
+                  </option>
+                ))}
+              </select>
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-              <div className="md:col-span-4">
-                <label className="block text-[10.5px] font-mono uppercase text-[#525B6B] mb-1">
-                  Scene Photograph
-                </label>
-                <select
-                  value={activePhoto?.photo_id ?? ""}
-                  onChange={(e) => setSelectedPhotoId(e.target.value)}
-                  className="w-full px-2.5 py-2 text-[12px] font-mono bg-white border border-[#D4D0C5] rounded-[2px] text-[#171A21]"
-                >
-                  {workspace.photos.map((p) => (
-                    <option key={p.photo_id} value={p.photo_id}>
-                      {p.ref} · {p.room} ({p.width}×{p.height})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="md:col-span-2">
-                <label className="block text-[10.5px] font-mono uppercase text-[#525B6B] mb-1">
-                  Room Width (m, opt.)
-                </label>
-                <input
-                  type="number"
-                  step="0.05"
-                  min="0.2"
-                  value={autoKnownWidth}
-                  onChange={(e) => setAutoKnownWidth(e.target.value)}
-                  placeholder="Unscaled"
-                  className="w-full px-2.5 py-2 text-[12px] font-mono bg-white border border-[#D4D0C5] rounded-[2px]"
-                />
-              </div>
-              <div className="md:col-span-2">
-                <label className="block text-[10.5px] font-mono uppercase text-[#525B6B] mb-1">
-                  Room Length (m, opt.)
-                </label>
-                <input
-                  type="number"
-                  step="0.05"
-                  min="0.2"
-                  value={autoKnownLength}
-                  onChange={(e) => setAutoKnownLength(e.target.value)}
-                  placeholder="Unscaled"
-                  className="w-full px-2.5 py-2 text-[12px] font-mono bg-white border border-[#D4D0C5] rounded-[2px]"
-                />
-              </div>
-              <div className="md:col-span-4 flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={busy || !activePhoto}
-                  onClick={handleGenerateAutoMap}
-                  className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-[12.5px] font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
-                >
-                  {generatingAutoMap ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-4 h-4" />
-                  )}
-                  {generatingAutoMap ? "Generating 2D Map…" : "Generate 2D Map"}
-                </button>
-              </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs text-[#525B6B] mb-1">
+                Width (m) <span className="text-[#7A8291]">opt.</span>
+              </label>
+              <input
+                type="number"
+                step="0.05"
+                min="0.2"
+                value={autoKnownWidth}
+                onChange={(e) => setAutoKnownWidth(e.target.value)}
+                placeholder="Unscaled"
+                className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-[#D4D0C5] rounded-[2px]"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs text-[#525B6B] mb-1">
+                Length (m) <span className="text-[#7A8291]">opt.</span>
+              </label>
+              <input
+                type="number"
+                step="0.05"
+                min="0.2"
+                value={autoKnownLength}
+                onChange={(e) => setAutoKnownLength(e.target.value)}
+                placeholder="Unscaled"
+                className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-[#D4D0C5] rounded-[2px]"
+              />
+            </div>
+            <div className="md:col-span-4">
+              <button
+                type="button"
+                disabled={busy || !activePhoto}
+                onClick={handleGenerateFloorplan}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
+              >
+                {generatingAutoMap ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                {generatingAutoMap
+                  ? "Generating Floorplan…"
+                  : activePlane
+                  ? "Update Floorplan"
+                  : "Generate Floorplan"}
+              </button>
             </div>
           </div>
 
-          {/* PRIMARY OUTPUT: Clean 2D Architectural Floorplan + Source Reference & Limitations */}
+          {/* 2D Floorplan + Source Photo Sidebar */}
           {activePlane ? (
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-              {/* MAIN 2D ARCHITECTURAL FLOORPLAN (8 cols) */}
               <div className="xl:col-span-8 bg-white border border-[#E2DFD7] flex flex-col">
                 <div className="px-4 py-3 border-b border-[#E2DFD7] flex flex-wrap items-center justify-between gap-2 bg-[#F5F3EE]/60">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-[10.5px] uppercase tracking-[0.08em] text-[#171A21] font-semibold">
-                      2D Floorplan · {activePlane.plane.name}
-                    </span>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-[#171A21]">{activePlane.plane.name}</span>
+                    <span className="text-[#D4D0C5]">·</span>
                     <span
-                      className={`px-1.5 py-0.5 text-[10px] font-mono uppercase border ${
-                        isMetric
-                          ? "bg-[#EFF6F3] text-[#2E5E4E] border-[#2E5E4E]/30"
-                          : "bg-[#FCF8EE] text-[#92400E] border-[#92400E]/30"
-                      }`}
+                      className={`font-medium ${isMetric ? "text-[#2E5E4E]" : "text-[#92400E]"}`}
                     >
                       {isMetric
-                        ? `Metric · ${planeW.toFixed(2)}m × ${planeL.toFixed(2)}m`
-                        : "Unscaled · Relative Proportions"}
+                        ? `${planeW.toFixed(2)} m × ${planeL.toFixed(2)} m`
+                        : "Unscaled layout"}
                     </span>
-                    {activeAutoMeta && (
-                      <span className="px-1.5 py-0.5 text-[10px] font-mono uppercase border bg-white text-[#525B6B] border-[#E2DFD7]">
-                        {activeAutoMeta.confidence_level.replace(/_/g, " ")}
-                      </span>
-                    )}
                   </div>
-                  <div className="flex items-center gap-3 text-[11px] font-mono text-[#525B6B]">
-                    {rectBgUrl && (
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={showRectifiedBg}
-                          onChange={(e) => setShowRectifiedBg(e.target.checked)}
-                        />
-                        Photo Underlay
-                      </label>
-                    )}
-                  </div>
+                  {rectBgUrl && (
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[#525B6B] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={showRectifiedBg}
+                        onChange={(e) => setShowRectifiedBg(e.target.checked)}
+                      />
+                      Photo overlay
+                    </label>
+                  )}
                 </div>
 
                 <div className="p-3 bg-[#FAF9F6] flex-1 flex items-center justify-center">
@@ -1240,7 +968,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       </clipPath>
                     </defs>
 
-                    {/* Optional orthorectified photographic surface under CAD plan */}
                     {showRectifiedBg && rectBgUrl && (
                       <image
                         href={rectBgUrl}
@@ -1253,7 +980,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       />
                     )}
 
-                    {/* Architectural outer boundary */}
                     <rect
                       x={mapX0}
                       y={mapY0}
@@ -1264,7 +990,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       strokeWidth="1.6"
                     />
 
-                    {/* Observed floor polygon boundary (if distinct from full rect) */}
                     {activeAutoMeta &&
                       activeAutoMeta.observed_floor_polygon_plane.length >= 3 && (
                         <g clipPath="url(#floorplan-bounds-clip)">
@@ -1280,7 +1005,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                         </g>
                       )}
 
-                    {/* Subtle architectural gridlines */}
                     {Array.from({ length: isMetric ? Math.floor(planeW * 2) + 1 : 5 }).map(
                       (_, idx) => {
                         const xm = isMetric ? idx * 0.5 : (planeW / 4) * idx;
@@ -1346,7 +1070,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       }
                     )}
 
-                    {/* Architectural context features (furniture footprints, rugs, doorways) */}
+                    {/* Architectural room features */}
                     {activeAutoMeta?.architectural_features.map((feat, idx) => {
                       if (feat.plane_polygon.length < 2) return null;
                       const pts = feat.plane_polygon
@@ -1380,7 +1104,11 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                         <g key={`feat-${idx}`}>
                           <polygon
                             points={pts}
-                            fill={feat.role === "rug" ? "rgba(180,165,140,0.12)" : "rgba(100,116,139,0.12)"}
+                            fill={
+                              feat.role === "rug"
+                                ? "rgba(180,165,140,0.12)"
+                                : "rgba(100,116,139,0.12)"
+                            }
                             stroke={feat.role === "rug" ? "#8C7B65" : "#64748B"}
                             strokeWidth="1"
                             strokeDasharray={feat.role === "rug" ? "3 2" : undefined}
@@ -1399,7 +1127,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       );
                     })}
 
-                    {/* Deduplicated pairwise metric distance lines (metric planes only) */}
+                    {/* Estimated pairwise distances */}
                     {isMetric &&
                       planeMeasurements.map((m) => {
                         const pa = planePositions.find(
@@ -1415,15 +1143,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                         const y2 = toSvgY(pb.y);
                         const mx = (x1 + x2) / 2;
                         const my = (y1 + y2) / 2;
-                        const ci = m.measurement.uncertainty;
-                        const halfWidth =
-                          ci && ci.lower_p2_5 != null && ci.upper_p97_5 != null
-                            ? (ci.upper_p97_5 - ci.lower_p2_5) / 2
-                            : null;
-                        const label =
-                          halfWidth !== null && Number.isFinite(halfWidth)
-                            ? `${m.measurement.distance_m.toFixed(2)}m ±${halfWidth.toFixed(2)}`
-                            : `${m.measurement.distance_m.toFixed(2)}m`;
+                        const label = `${m.measurement.distance_m.toFixed(2)} m`;
                         return (
                           <g key={m.measurement.measurement_id}>
                             <line
@@ -1436,9 +1156,9 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                               strokeDasharray="4 3"
                             />
                             <rect
-                              x={mx - 46}
+                              x={mx - 28}
                               y={my - 9}
-                              width={92}
+                              width={56}
                               height={16}
                               fill="#FFFFFF"
                               stroke="#1E3A5F"
@@ -1459,7 +1179,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                         );
                       })}
 
-                    {/* Exhibit physical geometry primitives (point / line / polygon / footprint) */}
+                    {/* Floor exhibits */}
                     {planePositions
                       .filter((p) => !p.offPlane)
                       .map((p) => {
@@ -1504,7 +1224,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                               cx={sx}
                               cy={sy}
                               r={5.5}
-                              fill={p.status === "confirmed" ? "#991B1B" : "#1E3A5F"}
+                              fill="#991B1B"
                               stroke="#FFFFFF"
                               strokeWidth="1.8"
                             />
@@ -1512,7 +1232,6 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                         );
                       })}
 
-                    {/* Collision-free Exhibit Labels with crisp leader lines */}
                     {placedExhibitLabels.map((lbl) => {
                       const cx = lbl.x + lbl.width / 2;
                       const cy = lbl.y + lbl.height / 2;
@@ -1569,7 +1288,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       );
                     })}
 
-                    {/* Proportional Scale Bar — STRICTLY OMITTED when unscaled */}
+                    {/* Scale Bar (shown only when room dimensions are provided) */}
                     {isMetric ? (
                       <g transform={`translate(${padL}, ${mapY0 + mapH + 22})`}>
                         <line
@@ -1616,7 +1335,7 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                           fontFamily="'IBM Plex Mono', monospace"
                           fill="#525B6B"
                         >
-                          {planeW.toFixed(2)} m × {planeL.toFixed(2)} m · Ground-Contact Projection
+                          {planeW.toFixed(2)} m × {planeL.toFixed(2)} m
                         </text>
                       </g>
                     ) : (
@@ -1627,41 +1346,29 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                         fontFamily="'IBM Plex Mono', monospace"
                         fill="#92400E"
                       >
-                        UNSCALED MAP — Relative proportions only · Enter known room dimensions above for metric distances
+                        Unscaled — enter room width &amp; length above to estimate distances
                       </text>
                     )}
                   </svg>
                 </div>
 
-                {/* Compact Diagnostics Footer */}
-                <div className="px-4 py-2.5 border-t border-[#E2DFD7] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#525B6B] tabular-nums">
-                  <span>
-                    Mapped On-Plane: <strong className="text-[#171A21]">{confirmedOnPlanePositions.length}</strong>
-                    {" · "}
-                    Off-Plane Flagged: <strong className="text-[#92400E]">{offPlanePositions.length}</strong>
-                    {activeAutoMeta && (
-                      <>
-                        {" · "}Surface: <strong className="text-[#171A21]">{activeAutoMeta.surface_source}</strong>
-                      </>
-                    )}
-                  </span>
-                  {activeCalRev && (
-                    <span>
-                      Quality: <strong className="text-[#171A21]">{activeCalRev.revision.quality_state}</strong>
-                    </span>
-                  )}
+                {/* Single concise, honest limitation line */}
+                <div className="px-4 py-2.5 border-t border-[#E2DFD7] text-xs text-[#525B6B]">
+                  {isMetric
+                    ? "Estimated 2D floor distances from a single photograph — verify critical measurements on site."
+                    : "Relative 2D floor layout from a single photograph — elevated items are listed separately."}
                 </div>
               </div>
 
-              {/* RIGHT SIDEBAR: Source Plate Preview + Off-Plane Limitations (4 cols) */}
+              {/* Right Sidebar: Source Photo + Elevated Items */}
               <div className="xl:col-span-4 space-y-4">
                 <div className="bg-white border border-[#E2DFD7] flex flex-col">
-                  <div className="px-4 py-2.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex items-center justify-between">
-                    <span className="font-mono text-[10.5px] uppercase tracking-[0.08em] text-[#525B6B]">
-                      Source Perspective ·{" "}
+                  <div className="px-4 py-2.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex items-center justify-between text-xs">
+                    <span className="font-medium text-[#171A21]">
+                      Source Photo{" "}
                       {activePhoto && <RefLink refId={activePhoto.ref} onInspect={onInspectRef} />}
                     </span>
-                    <label className="inline-flex items-center gap-1 text-[10.5px] font-mono text-[#525B6B] cursor-pointer">
+                    <label className="inline-flex items-center gap-1.5 text-[#525B6B] cursor-pointer">
                       <input
                         type="checkbox"
                         checked={showMasks}
@@ -1682,136 +1389,91 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       }`}
                     />
                   </div>
-                  <div className="px-3.5 py-2 border-t border-[#E2DFD7] text-[10.5px] font-mono text-[#525B6B] flex justify-between">
-                    <span>Blue quad: detected floor plane</span>
-                    {hoverPhotoUv && (
-                      <span className="tabular-nums">
-                        ({hoverPhotoUv.u}, {hoverPhotoUv.v})
-                      </span>
-                    )}
+                  <div className="px-3.5 py-2 border-t border-[#E2DFD7] text-[11px] text-[#525B6B]">
+                    Blue outline shows the detected floor area.
                   </div>
                 </div>
 
-                {/* Explicit Off-Plane / Limitations Disclosure */}
                 {offPlanePositions.length > 0 && (
-                  <div className="bg-[#FCF8EE] border border-[#92400E]/35 p-4 space-y-2">
-                    <div className="flex items-center gap-2 text-[#92400E] font-mono text-[11px] uppercase font-semibold">
+                  <div className="bg-[#FCF8EE] border border-[#92400E]/30 p-4 space-y-2">
+                    <div className="flex items-center gap-2 text-[#92400E] text-xs font-semibold">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      Off-Plane Exhibits Excluded From Floor ({offPlanePositions.length})
+                      Elevated / Off-Floor Items ({offPlanePositions.length})
                     </div>
-                    <div className="space-y-1.5 text-[12px] text-[#5A2D0C]">
+                    <p className="text-[11.5px] text-[#5A2D0C]">
+                      Excluded from floor distances because they are not resting on the floor.
+                    </p>
+                    <div className="space-y-1.5 text-xs text-[#5A2D0C] pt-1">
                       {offPlanePositions.map((p) => (
-                        <div key={p.posRevId} className="border-t border-[#92400E]/15 pt-1.5 first:border-t-0 first:pt-0">
-                          <div className="font-mono text-[11px] font-semibold">
+                        <div
+                          key={p.posRevId}
+                          className="border-t border-[#92400E]/15 pt-1.5 first:border-t-0 first:pt-0"
+                        >
+                          <div className="font-medium">
                             <RefLink refId={p.evidenceRef} onInspect={onInspectRef} /> · {p.label}
                           </div>
-                          <p className="text-[11.5px] leading-snug mt-0.5">
-                            {p.offPlaneReason ?? "Elevated off the floor plane — excluded from planar floor distances."}
-                          </p>
+                          {p.offPlaneReason && (
+                            <p className="text-[11px] text-[#78350F] mt-0.5">{p.offPlaneReason}</p>
+                          )}
                         </div>
                       ))}
                     </div>
-                  </div>
-                )}
-
-                {activeAutoMeta && activeAutoMeta.limitations.length > 0 && (
-                  <div className="bg-white border border-[#E2DFD7] p-4 space-y-1.5">
-                    <div className="font-mono text-[10.5px] uppercase tracking-[0.08em] text-[#525B6B] font-semibold">
-                      Map Geometry &amp; Limitations
-                    </div>
-                    <ul className="space-y-1 text-[11.5px] text-[#374151] leading-snug">
-                      {activeAutoMeta.limitations.map((lim, i) => (
-                        <li key={i}>• {lim}</li>
-                      ))}
-                    </ul>
                   </div>
                 )}
               </div>
             </div>
           ) : (
             <div className="bg-white border border-[#E2DFD7] p-8 text-center space-y-2">
-              <p className="font-serif text-[17px] text-[#171A21]">
-                Ready to generate your 2D floorplan
-              </p>
-              <p className="text-[13px] text-[#525B6B] max-w-xl mx-auto">
-                Click <strong>Generate 2D Map</strong> above to automatically detect the floor
-                surface and map confirmed exhibits from {activePhoto?.ref}.
+              <p className="font-serif text-lg text-[#171A21]">Ready to generate floorplan</p>
+              <p className="text-xs text-[#525B6B] max-w-md mx-auto">
+                Click <strong>Generate Floorplan</strong> above to map confirmed floor exhibits from
+                your scene photograph.
               </p>
             </div>
           )}
 
-          {/* Structured Coordinate & Deduplicated Pairwise Distance Registers */}
+          {/* Exhibits & Estimated Distances Tables */}
           {activePlane && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <div className="bg-white border border-[#E2DFD7]">
                 <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#F5F3EE]/60">
-                  <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21]">
-                    Mapped Evidence Coordinates ({planePositions.length})
-                  </h3>
+                  <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
+                    Mapped Exhibits ({planePositions.length})
+                  </h2>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-[#E2DFD7] font-mono text-[10px] uppercase text-[#525B6B] bg-[#FAF9F6]">
-                        <th className="py-2.5 px-4">Exhibit</th>
-                        <th className="py-2.5 px-3">Coords ({unitLabel})</th>
-                        <th className="py-2.5 px-3">Geometry</th>
-                        <th className="py-2.5 px-3">Status</th>
-                        <th className="py-2.5 px-4 text-right">Export</th>
+                      <tr className="border-b border-[#E2DFD7] text-[11px] text-[#525B6B] bg-[#FAF9F6]">
+                        <th className="py-2.5 px-4 font-medium">Exhibit</th>
+                        <th className="py-2.5 px-3 font-medium">
+                          Position {isMetric ? "(m)" : ""}
+                        </th>
+                        <th className="py-2.5 px-4 font-medium">Placement</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#ECE9E2] text-[12px]">
+                    <tbody className="divide-y divide-[#ECE9E2] text-xs">
                       {planePositions.length === 0 ? (
                         <tr>
-                          <td colSpan={5} className="py-6 px-4 text-center text-[#525B6B]">
-                            No confirmed exhibits mapped on this plane yet. Promote exhibits in
-                            Plates &amp; Evidence, then click Generate 2D Map.
+                          <td colSpan={3} className="py-6 px-4 text-center text-[#525B6B]">
+                            Add exhibits in Photos &amp; Evidence, then click Update Floorplan.
                           </td>
                         </tr>
                       ) : (
                         planePositions.map((p) => (
-                          <tr key={p.posRevId} className="hover:bg-[#FAF9F6]">
+                          <tr key={p.posRevId}>
                             <td className="py-2.5 px-4">
-                              <RefLink refId={p.evidenceRef} onInspect={onInspectRef} />
-                              <div className="text-[11px] text-[#525B6B]">{p.label}</div>
+                              <RefLink refId={p.evidenceRef} onInspect={onInspectRef} />{" "}
+                              <span className="text-[#171A21] font-medium">{p.label}</span>
                             </td>
                             <td className="py-2.5 px-3 font-mono tabular-nums text-[#171A21]">
+                              {p.offPlane ? "—" : `(${p.x.toFixed(2)}, ${p.y.toFixed(2)})`}
+                            </td>
+                            <td className="py-2.5 px-4">
                               {p.offPlane ? (
-                                <span className="text-[#92400E]">Off-Plane</span>
+                                <span className="text-[#92400E] font-medium">Off floor</span>
                               ) : (
-                                `(${p.x.toFixed(2)}, ${p.y.toFixed(2)})`
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 font-mono text-[11px] text-[#525B6B] uppercase">
-                              {p.geometryType}
-                            </td>
-                            <td className="py-2.5 px-3">
-                              <span
-                                className={`px-1.5 py-0.5 font-mono text-[10px] uppercase border rounded-[2px] ${
-                                  p.offPlane
-                                    ? "bg-[#FCF8EE] text-[#92400E] border-[#92400E]/30"
-                                    : p.status === "confirmed"
-                                    ? "bg-[#EFF6F3] text-[#2E5E4E] border-[#2E5E4E]/30"
-                                    : "bg-[#FAF9F6] text-[#525B6B] border-[#E2DFD7]"
-                                }`}
-                              >
-                                {p.offPlane ? "off-plane" : p.status}
-                              </span>
-                            </td>
-                            <td className="py-2.5 px-4 text-right">
-                              {p.status === "confirmed" && !p.offPlane && (
-                                <button
-                                  type="button"
-                                  disabled={busy || p.isExported}
-                                  onClick={() => handleSelectExport(p.evidenceRef, p.posRevId)}
-                                  className={`px-2 py-0.5 text-[10px] font-mono uppercase rounded-[2px] border cursor-pointer ${
-                                    p.isExported
-                                      ? "bg-[#1E3A5F] text-white border-[#1E3A5F]"
-                                      : "bg-white text-[#525B6B] border-[#E2DFD7] hover:border-[#1E3A5F]"
-                                  }`}
-                                >
-                                  {p.isExported ? "Primary" : "Set Primary"}
-                                </button>
+                                <span className="text-[#2E5E4E] font-medium">On floor</span>
                               )}
                             </td>
                           </tr>
@@ -1823,36 +1485,31 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
               </div>
 
               <div className="bg-white border border-[#E2DFD7]">
-                <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex items-center justify-between">
-                  <h3 className="text-[12px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21]">
-                    Pairwise Metric Distances ({planeMeasurements.length})
-                  </h3>
-                  <span className="font-mono text-[10px] text-[#525B6B]">
-                    Deduplicated · 95% Monte Carlo CI
-                  </span>
+                <div className="px-5 py-3 border-b border-[#E2DFD7] bg-[#F5F3EE]/60">
+                  <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
+                    Estimated Distances ({planeMeasurements.length})
+                  </h2>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse">
                     <thead>
-                      <tr className="border-b border-[#E2DFD7] font-mono text-[10px] uppercase text-[#525B6B] bg-[#FAF9F6]">
-                        <th className="py-2.5 px-4">Pair</th>
-                        <th className="py-2.5 px-3">Distance</th>
-                        <th className="py-2.5 px-3">95% CI</th>
-                        <th className="py-2.5 px-4">Reliability</th>
+                      <tr className="border-b border-[#E2DFD7] text-[11px] text-[#525B6B] bg-[#FAF9F6]">
+                        <th className="py-2.5 px-4 font-medium">Between</th>
+                        <th className="py-2.5 px-3 font-medium">Distance</th>
+                        <th className="py-2.5 px-4 font-medium">Est. Range</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#ECE9E2] text-[12px]">
+                    <tbody className="divide-y divide-[#ECE9E2] text-xs">
                       {!isMetric ? (
                         <tr>
-                          <td colSpan={4} className="py-6 px-4 text-center text-[#92400E] bg-[#FCF8EE]/60">
-                            Map is currently unscaled. Enter known room width &amp; length above and
-                            click Generate 2D Map to unlock metric distances.
+                          <td colSpan={3} className="py-6 px-4 text-center text-[#525B6B]">
+                            Enter room width and length above to estimate distances.
                           </td>
                         </tr>
                       ) : planeMeasurements.length === 0 ? (
                         <tr>
-                          <td colSpan={4} className="py-6 px-4 text-center text-[#525B6B]">
-                            Confirm at least two floor-resting exhibits to compute metric distances.
+                          <td colSpan={3} className="py-6 px-4 text-center text-[#525B6B]">
+                            Map at least two floor exhibits to see distances.
                           </td>
                         </tr>
                       ) : (
@@ -1865,33 +1522,18 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                             (p) => p.posRevId === m.measurement.position_revision_id_b
                           );
                           return (
-                            <tr key={m.measurement.measurement_id} className="hover:bg-[#FAF9F6]">
-                              <td className="py-2.5 px-4">
-                                <RefLink
-                                  refId={m.measurement.measurement_id}
-                                  onInspect={onInspectRef}
-                                />
-                                <div className="font-mono text-[10.5px] text-[#525B6B]">
-                                  {pa ? pa.evidenceRef.replace("evidence.", "") : m.measurement.position_revision_id_a}{" "}
-                                  ↔{" "}
-                                  {pb ? pb.evidenceRef.replace("evidence.", "") : m.measurement.position_revision_id_b}
-                                </div>
+                            <tr key={m.measurement.measurement_id}>
+                              <td className="py-2.5 px-4 text-[#171A21]">
+                                {pa ? pa.label : m.measurement.position_revision_id_a} ↔{" "}
+                                {pb ? pb.label : m.measurement.position_revision_id_b}
                               </td>
                               <td className="py-2.5 px-3 font-mono font-semibold tabular-nums text-[#171A21]">
-                                {m.measurement.distance_m.toFixed(3)} m
-                                <div className="text-[10px] font-normal text-[#525B6B]">
-                                  {m.measurement.axis_direction_label}
-                                </div>
+                                {m.measurement.distance_m.toFixed(2)} m
                               </td>
-                              <td className="py-2.5 px-3 font-mono tabular-nums text-[11px] text-[#171A21]">
+                              <td className="py-2.5 px-4 font-mono tabular-nums text-[#525B6B]">
                                 {u && u.lower_p2_5 != null && u.upper_p97_5 != null
-                                  ? `[${u.lower_p2_5.toFixed(3)}, ${u.upper_p97_5.toFixed(3)}] m`
-                                  : "n/a"}
-                              </td>
-                              <td className="py-2.5 px-4">
-                                <span className="px-1.5 py-0.5 font-mono text-[10px] uppercase bg-[#EFF6F3] text-[#2E5E4E] border border-[#2E5E4E]/30 rounded-[2px]">
-                                  {u?.reliability_state ?? "nominal"}
-                                </span>
+                                  ? `${u.lower_p2_5.toFixed(2)}–${u.upper_p97_5.toFixed(2)} m`
+                                  : "—"}
                               </td>
                             </tr>
                           );
@@ -1904,56 +1546,47 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
             </div>
           )}
 
-          {/* COLLAPSIBLE OPTIONAL MANUAL ADJUSTMENTS ACCORDION */}
+          {/* Optional Manual Adjustments Drawer (collapsed by default) */}
           <div className="bg-white border border-[#E2DFD7]">
             <button
               type="button"
               onClick={() => setShowManualPanel((s) => !s)}
               className="w-full px-5 py-3.5 flex items-center justify-between text-left bg-[#FAF9F6] hover:bg-[#F5F3EE] transition-colors cursor-pointer"
             >
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2 text-xs font-medium text-[#171A21]">
                 {showManualPanel ? (
                   <ChevronDown className="w-4 h-4 text-[#1E3A5F]" />
                 ) : (
                   <ChevronRight className="w-4 h-4 text-[#525B6B]" />
                 )}
-                <Sliders className="w-4 h-4 text-[#1E3A5F]" />
-                <div>
-                  <span className="font-mono text-[11.5px] uppercase tracking-[0.08em] font-semibold text-[#171A21]">
-                    Optional Scale &amp; Manual Calibration Adjustments
-                  </span>
-                  <span className="ml-2.5 text-[11.5px] text-[#525B6B]">
-                    Manual 4-corner fine-tuning, custom planes, checkpoints, exhibit repositioning &amp; custom distance checks
-                  </span>
-                </div>
+                <Sliders className="w-3.5 h-3.5 text-[#1E3A5F]" />
+                <span>Adjust Floorplan &amp; Exhibits Manually</span>
+                <span className="text-[#525B6B] font-normal hidden sm:inline">
+                  — fine-tune corners, move an exhibit, or mark items off the floor
+                </span>
               </div>
-              <span className="font-mono text-[10.5px] text-[#1E3A5F]">
-                {showManualPanel ? "Hide" : "Expand"}
-              </span>
+              <span className="text-xs text-[#1E3A5F]">{showManualPanel ? "Hide" : "Open"}</span>
             </button>
 
             {showManualPanel && (
-              <div className="p-5 border-t border-[#E2DFD7] space-y-6">
+              <div className="p-5 border-t border-[#E2DFD7] space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <span className="font-mono text-[11px] text-[#525B6B] mr-1">
-                      Source Photo Interaction Mode:
-                    </span>
+                    <span className="text-xs text-[#525B6B] mr-1">Photo click mode:</span>
                     {(
                       [
-                        ["calibrate", "1. Drag Corners"],
-                        ["checkpoint", "2. Checkpoint"],
-                        ["position", "3. Place Exhibit"],
+                        ["calibrate", "Drag floor corners"],
+                        ["position", "Place an exhibit"],
                       ] as const
                     ).map(([m, label]) => (
                       <button
                         key={m}
                         type="button"
                         onClick={() => setMode(m)}
-                        className={`px-2.5 py-1 text-[11px] font-mono rounded-[2px] border cursor-pointer transition-colors ${
+                        className={`px-2.5 py-1 text-xs rounded-[2px] border cursor-pointer ${
                           mode === m
                             ? "bg-[#1E3A5F] text-white border-[#1E3A5F]"
-                            : "bg-white text-[#525B6B] border-[#E2DFD7] hover:text-[#171A21]"
+                            : "bg-white text-[#525B6B] border-[#D4D0C5]"
                         }`}
                       >
                         {label}
@@ -1963,10 +1596,10 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowCreatePlane((s) => !s)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 text-[11.5px] font-medium bg-white border border-[#E2DFD7] hover:border-[#1E3A5F] text-[#171A21] rounded-[2px] cursor-pointer"
+                    className="inline-flex items-center gap-1 px-3 py-1 text-xs bg-white border border-[#D4D0C5] hover:border-[#1E3A5F] text-[#171A21] rounded-[2px] cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    Define Custom Plane
+                    Add Custom Surface
                   </button>
                 </div>
 
@@ -1976,69 +1609,54 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                     className="bg-[#FAF9F6] border border-[#E2DFD7] p-4 space-y-3"
                   >
                     <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-                      <div className="md:col-span-2">
-                        <label className="block text-[10.5px] font-mono uppercase text-[#525B6B] mb-1">
-                          Plane Name
-                        </label>
-                        <input
-                          value={newPlaneName}
-                          onChange={(e) => setNewPlaneName(e.target.value)}
-                          placeholder="e.g. Harbor Room Floor"
-                          required
-                          className="w-full px-2.5 py-1.5 text-[12.5px] bg-white border border-[#E2DFD7] rounded-[2px]"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10.5px] font-mono uppercase text-[#525B6B] mb-1">
-                          Surface
-                        </label>
-                        <select
-                          value={newPlaneSurface}
-                          onChange={(e) => setNewPlaneSurface(e.target.value)}
-                          className="w-full px-2.5 py-1.5 text-[12.5px] bg-white border border-[#E2DFD7] rounded-[2px]"
-                        >
-                          <option value="floor">Floor</option>
-                          <option value="tabletop">Tabletop / Desk</option>
-                          <option value="wall">Wall</option>
-                          <option value="courtyard">Exterior Ground</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[10.5px] font-mono uppercase text-[#525B6B] mb-1">
-                          Scale Mode
-                        </label>
-                        <select
-                          value={newPlaneMode}
-                          onChange={(e) =>
-                            setNewPlaneMode(
-                              e.target.value as "metric_calibrated" | "rectified_unscaled"
-                            )
-                          }
-                          className="w-full px-2.5 py-1.5 text-[12.5px] bg-white border border-[#E2DFD7] rounded-[2px]"
-                        >
-                          <option value="metric_calibrated">Metric (m)</option>
-                          <option value="rectified_unscaled">Unscaled</option>
-                        </select>
-                      </div>
+                      <input
+                        value={newPlaneName}
+                        onChange={(e) => setNewPlaneName(e.target.value)}
+                        placeholder="Surface name (e.g., Desk top)"
+                        required
+                        className="md:col-span-2 px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5]"
+                      />
+                      <select
+                        value={newPlaneSurface}
+                        onChange={(e) => setNewPlaneSurface(e.target.value)}
+                        className="px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5]"
+                      >
+                        <option value="floor">Floor</option>
+                        <option value="tabletop">Table / Desk</option>
+                        <option value="wall">Wall</option>
+                        <option value="courtyard">Outdoor Ground</option>
+                      </select>
+                      <select
+                        value={newPlaneMode}
+                        onChange={(e) =>
+                          setNewPlaneMode(
+                            e.target.value as "metric_calibrated" | "rectified_unscaled"
+                          )
+                        }
+                        className="px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5]"
+                      >
+                        <option value="metric_calibrated">Scaled (meters)</option>
+                        <option value="rectified_unscaled">Unscaled</option>
+                      </select>
                       {newPlaneMode === "metric_calibrated" ? (
                         <div className="grid grid-cols-2 gap-1.5">
                           <input
                             type="number"
-                            step="0.01"
+                            step="0.05"
                             min="0.1"
                             value={newPlaneW}
                             onChange={(e) => setNewPlaneW(e.target.value)}
                             placeholder="W (m)"
-                            className="w-full px-2 py-1.5 text-[12px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
+                            className="px-2 py-1.5 text-xs font-mono bg-white border border-[#D4D0C5]"
                           />
                           <input
                             type="number"
-                            step="0.01"
+                            step="0.05"
                             min="0.1"
                             value={newPlaneL}
                             onChange={(e) => setNewPlaneL(e.target.value)}
                             placeholder="L (m)"
-                            className="w-full px-2 py-1.5 text-[12px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
+                            className="px-2 py-1.5 text-xs font-mono bg-white border border-[#D4D0C5]"
                           />
                         </div>
                       ) : (
@@ -2048,8 +1666,8 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                           min="0.2"
                           value={newPlaneAspect}
                           onChange={(e) => setNewPlaneAspect(e.target.value)}
-                          placeholder="Aspect"
-                          className="w-full px-2 py-1.5 text-[12px] font-mono bg-white border border-[#E2DFD7] rounded-[2px]"
+                          placeholder="Aspect ratio"
+                          className="px-2 py-1.5 text-xs font-mono bg-white border border-[#D4D0C5]"
                         />
                       )}
                     </div>
@@ -2057,182 +1675,80 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setShowCreatePlane(false)}
-                        className="px-3 py-1 text-[11.5px] border border-[#E2DFD7] bg-white rounded-[2px] cursor-pointer"
+                        className="px-3 py-1 text-xs text-[#525B6B] cursor-pointer"
                       >
                         Cancel
                       </button>
                       <button
                         type="submit"
                         disabled={busy}
-                        className="px-3 py-1 text-[11.5px] font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
+                        className="px-3 py-1 text-xs font-medium bg-[#1E3A5F] text-white rounded-[2px] cursor-pointer"
                       >
-                        Create Plane
+                        Add Surface
                       </button>
                     </div>
                   </form>
                 )}
 
                 {activePlane && (
-                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                    {/* Panel 1: Manual Corners & Checkpoints */}
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                    {/* Adjust Floor Corners */}
                     <div className="border border-[#E2DFD7] p-4 space-y-3">
-                      <div className="flex items-center gap-2 border-b border-[#ECE9E2] pb-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#171A21]">
                         <Layers className="w-3.5 h-3.5 text-[#1E3A5F]" />
-                        <h4 className="text-[11px] font-mono uppercase tracking-[0.08em] font-semibold">
-                          Corner Fine-Tuning &amp; Checkpoints
-                        </h4>
+                        Floor Corners
                       </div>
-                      <div className="grid grid-cols-2 gap-1.5 text-[10.5px] font-mono tabular-nums">
-                        {controlPoints.map((cp) => (
-                          <div
-                            key={cp.label}
-                            className="px-2 py-1 bg-[#FAF9F6] border border-[#E2DFD7] flex justify-between"
-                          >
-                            <span className="font-semibold text-[#1E3A5F]">{cp.label}</span>
-                            <span>
-                              {cp.u}, {cp.v}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={handleDraftCalibration}
-                          className="px-2.5 py-1.5 text-[11.5px] font-medium bg-[#1E3A5F] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
-                        >
-                          Recompute Homography
-                        </button>
-                        {activeCalRev && activeCalRev.revision.confirmation_status !== "confirmed" && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={handleConfirmCalibration}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-medium bg-[#2E5E4E] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Confirm
-                          </button>
-                        )}
-                      </div>
-
-                      {activeCalRev && (
-                        <form onSubmit={handleAddCheckpoint} className="pt-2 border-t border-[#ECE9E2] space-y-2">
-                          <div className="flex justify-between text-[10.5px] font-mono text-[#525B6B]">
-                            <span>Checkpoints ({activeCalRev.checkpoints.length})</span>
-                            <button
-                              type="button"
-                              onClick={() => setMode("checkpoint")}
-                              className="text-[#1E3A5F] underline cursor-pointer"
-                            >
-                              Pick on photo
-                            </button>
-                          </div>
-                          <div className="grid grid-cols-3 gap-1.5">
-                            <input
-                              value={cpLabel}
-                              onChange={(e) => setCpLabel(e.target.value)}
-                              className="px-2 py-1 text-[11px] font-mono border border-[#E2DFD7]"
-                            />
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={cpX}
-                              onChange={(e) => setCpX(e.target.value)}
-                              className="px-2 py-1 text-[11px] font-mono border border-[#E2DFD7]"
-                            />
-                            <input
-                              type="number"
-                              step="0.01"
-                              value={cpY}
-                              onChange={(e) => setCpY(e.target.value)}
-                              className="px-2 py-1 text-[11px] font-mono border border-[#E2DFD7]"
-                            />
-                          </div>
-                          <button
-                            type="submit"
-                            disabled={busy || !cpUv}
-                            className="w-full py-1 text-[10.5px] font-mono uppercase bg-[#FAF9F6] border border-[#E2DFD7] disabled:opacity-45 cursor-pointer"
-                          >
-                            {cpUv ? `Record at (${cpUv.u}, ${cpUv.v})` : "Click photo in Checkpoint mode"}
-                          </button>
-                        </form>
-                      )}
+                      <p className="text-xs text-[#525B6B]">
+                        Drag the 4 blue dots on the source photo above to adjust the floor area,
+                        then apply.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={handleUpdateCorners}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Apply Corners
+                      </button>
                     </div>
 
-                    {/* Panel 2: Manual Exhibit Repositioning / Off-Plane Override */}
-                    <div className="border border-[#E2DFD7] p-4 space-y-3">
-                      <div className="flex items-center gap-2 border-b border-[#ECE9E2] pb-2">
+                    {/* Reposition Exhibit or Mark Off-Floor */}
+                    <div className="border border-[#E2DFD7] p-4 space-y-2.5">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#171A21]">
                         <Crosshair className="w-3.5 h-3.5 text-[#1E3A5F]" />
-                        <h4 className="text-[11px] font-mono uppercase tracking-[0.08em] font-semibold">
-                          Reposition Exhibit / Off-Plane
-                        </h4>
+                        Move or Exclude Exhibit
                       </div>
                       {workspace.evidence.length === 0 ? (
-                        <p className="text-[12px] text-[#525B6B]">
-                          Promote exhibits in Plates &amp; Evidence first.
-                        </p>
+                        <p className="text-xs text-[#525B6B]">No confirmed exhibits yet.</p>
                       ) : (
-                        <div className="space-y-2.5">
+                        <>
                           <select
                             value={posEvidenceRef}
                             onChange={(e) => setPosEvidenceRef(e.target.value)}
-                            className="w-full px-2 py-1.5 text-[11.5px] font-mono bg-white border border-[#E2DFD7]"
+                            className="w-full px-2 py-1.5 text-xs bg-white border border-[#D4D0C5]"
                           >
                             {workspace.evidence.map((e) => (
                               <option key={e.ref} value={e.ref}>
-                                {e.ref} · {e.label}
+                                {e.ref.replace("evidence.", "")} · {e.label}
                               </option>
                             ))}
                           </select>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            <select
-                              value={posMethod}
-                              onChange={(e) =>
-                                setPosMethod(
-                                  e.target.value as "contact_point" | "mask_centroid" | "manual"
-                                )
-                              }
-                              className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7]"
-                            >
-                              <option value="contact_point">Contact Point</option>
-                              <option value="mask_centroid">Mask Centroid</option>
-                              <option value="manual">Manual Click</option>
-                            </select>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={handleSuggestAnchor}
-                              className="px-2 py-1 text-[11px] font-mono bg-[#FAF9F6] border border-[#E2DFD7] hover:border-[#1E3A5F] cursor-pointer"
-                            >
-                              Suggest Anchor
-                            </button>
-                          </div>
-                          <label className="flex items-start gap-2 text-[11.5px] text-[#171A21] cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={posPlaneConfirmed}
-                              onChange={(e) => setPosPlaneConfirmed(e.target.checked)}
-                              className="mt-0.5"
-                            />
-                            <span>Confirm object rests directly on floor plane</span>
-                          </label>
                           <div className="flex flex-wrap gap-2">
                             <button
                               type="button"
                               disabled={busy || !activeCalRev || !posUv}
                               onClick={handleCreateAndConfirmPosition}
-                              className="px-2.5 py-1 text-[11.5px] font-medium bg-[#1E3A5F] text-white disabled:opacity-45 cursor-pointer"
+                              className="px-2.5 py-1.5 text-xs font-medium bg-[#1E3A5F] text-white disabled:opacity-45 cursor-pointer rounded-[2px]"
                             >
-                              {posUv ? `Place (${posUv.u}, ${posUv.v})` : "Pick / Suggest"}
+                              {posUv ? "Save New Position" : "Click photo to place"}
                             </button>
                             <button
                               type="button"
                               onClick={() => setShowOffPlane((s) => !s)}
-                              className="px-2.5 py-1 text-[11px] font-mono border border-[#92400E]/40 text-[#92400E] bg-[#FCF8EE] cursor-pointer"
+                              className="px-2.5 py-1.5 text-xs border border-[#92400E]/40 text-[#92400E] bg-[#FCF8EE] cursor-pointer rounded-[2px]"
                             >
-                              Mark Off-Plane
+                              Mark Off Floor
                             </button>
                           </div>
                           {showOffPlane && (
@@ -2240,161 +1756,77 @@ export const SpatialMapView: React.FC<SpatialMapViewProps> = ({
                               <input
                                 value={offPlaneReason}
                                 onChange={(e) => setOffPlaneReason(e.target.value)}
-                                placeholder="Reason (e.g. elevated on desk)"
-                                className="w-full px-2 py-1 text-[11.5px] bg-white border border-[#E2DFD7]"
+                                placeholder="Where is it? (e.g., Mounted on wall)"
+                                className="w-full px-2 py-1 text-xs bg-white border border-[#D4D0C5]"
                               />
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={handleMarkOffPlane}
-                                className="px-2.5 py-1 text-[10.5px] font-mono bg-[#92400E] text-white cursor-pointer"
+                                className="px-2.5 py-1 text-xs font-medium bg-[#92400E] text-white cursor-pointer rounded-[2px]"
                               >
-                                Confirm Off-Plane
+                                Confirm Off Floor
                               </button>
                             </div>
                           )}
-                        </div>
+                        </>
                       )}
                     </div>
 
-                    {/* Panel 3: Manual Pairwise Distance */}
-                    <div className="border border-[#E2DFD7] p-4 space-y-3">
-                      <div className="flex items-center gap-2 border-b border-[#ECE9E2] pb-2">
+                    {/* Measure Specific Pair */}
+                    <div className="border border-[#E2DFD7] p-4 space-y-2.5">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[#171A21]">
                         <Ruler className="w-3.5 h-3.5 text-[#1E3A5F]" />
-                        <h4 className="text-[11px] font-mono uppercase tracking-[0.08em] font-semibold">
-                          Custom Pairwise Measurement
-                        </h4>
+                        Measure Between Exhibits
                       </div>
                       {!isMetric ? (
-                        <p className="text-[12px] text-[#92400E]">
-                          Requires metric room dimensions (width &amp; length in meters).
+                        <p className="text-xs text-[#525B6B]">
+                          Enter room width &amp; length above to measure distances.
                         </p>
                       ) : confirmedOnPlanePositions.length < 2 ? (
-                        <p className="text-[12px] text-[#525B6B]">
-                          Needs at least 2 confirmed on-plane exhibits.
+                        <p className="text-xs text-[#525B6B]">
+                          Needs at least 2 floor exhibits.
                         </p>
                       ) : (
-                        <form onSubmit={handleMeasure} className="space-y-2.5">
+                        <form onSubmit={handleMeasure} className="space-y-2">
                           <div className="grid grid-cols-2 gap-1.5">
                             <select
                               value={measurePosA}
                               onChange={(e) => setMeasurePosA(e.target.value)}
-                              className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7]"
+                              className="px-2 py-1.5 text-xs bg-white border border-[#D4D0C5]"
                             >
                               {confirmedOnPlanePositions.map((p) => (
                                 <option key={p.posRevId} value={p.posRevId}>
-                                  {p.evidenceRef.replace("evidence.", "")}
+                                  {p.evidenceRef.replace("evidence.", "")} · {p.label}
                                 </option>
                               ))}
                             </select>
                             <select
                               value={measurePosB}
                               onChange={(e) => setMeasurePosB(e.target.value)}
-                              className="px-2 py-1 text-[11px] font-mono bg-white border border-[#E2DFD7]"
+                              className="px-2 py-1.5 text-xs bg-white border border-[#D4D0C5]"
                             >
                               {confirmedOnPlanePositions.map((p) => (
                                 <option key={p.posRevId} value={p.posRevId}>
-                                  {p.evidenceRef.replace("evidence.", "")}
+                                  {p.evidenceRef.replace("evidence.", "")} · {p.label}
                                 </option>
                               ))}
                             </select>
                           </div>
-                          <div className="grid grid-cols-3 gap-1.5">
-                            <input
-                              type="number"
-                              step="0.5"
-                              value={sigmaCtrl}
-                              onChange={(e) => setSigmaCtrl(e.target.value)}
-                              title="Control point sigma (px)"
-                              className="px-2 py-1 text-[11px] font-mono border border-[#E2DFD7]"
-                            />
-                            <input
-                              type="number"
-                              step="0.5"
-                              value={sigmaPos}
-                              onChange={(e) => setSigmaPos(e.target.value)}
-                              title="Position sigma (px)"
-                              className="px-2 py-1 text-[11px] font-mono border border-[#E2DFD7]"
-                            />
-                            <input
-                              type="number"
-                              step="100"
-                              min="100"
-                              max="5000"
-                              value={mcSamples}
-                              onChange={(e) => setMcSamples(e.target.value)}
-                              title="Monte Carlo samples"
-                              className="px-2 py-1 text-[11px] font-mono border border-[#E2DFD7]"
-                            />
-                          </div>
                           <button
                             type="submit"
                             disabled={busy}
-                            className="w-full py-1.5 text-[11.5px] font-medium bg-[#1E3A5F] text-white disabled:opacity-50 cursor-pointer"
+                            className="w-full py-1.5 text-xs font-medium bg-[#1E3A5F] text-white disabled:opacity-50 cursor-pointer rounded-[2px]"
                           >
-                            Compute Pairwise Distance
+                            Calculate Distance
                           </button>
                         </form>
                       )}
                     </div>
                   </div>
                 )}
-
-                {/* Multi-Photo Spatial Reconciliation */}
-                {multiphoto &&
-                  (multiphoto.calibrated_photos.length > 1 ||
-                    Object.values(multiphoto.evidence_observations).some((obs) => obs.length > 1)) && (
-                    <div className="border border-[#E2DFD7]">
-                      <div className="px-4 py-2.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex flex-wrap items-center justify-between gap-2">
-                        <h4 className="text-[11px] font-mono uppercase tracking-[0.08em] font-semibold text-[#171A21]">
-                          Multi-Photo Reconciliation ({multiphoto.calibrated_photos.length} Viewpoints)
-                        </h4>
-                        <span className="font-mono text-[10px] text-[#525B6B]">
-                          Never auto-averaged · Explicit primary selection required
-                        </span>
-                      </div>
-                      <div className="divide-y divide-[#ECE9E2]">
-                        {Object.entries(multiphoto.evidence_observations).map(([evId, obs]) => {
-                          const res = multiphoto.export_resolutions[evId];
-                          const evLabel =
-                            workspace.evidence.find((e) => e.ref === evId)?.label ?? evId;
-                          return (
-                            <div
-                              key={evId}
-                              className="p-3 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
-                            >
-                              <div className="flex flex-wrap items-center gap-2">
-                                <RefLink refId={evId} onInspect={onInspectRef} />
-                                <span className="font-medium text-[#171A21]">{evLabel}</span>
-                                <span className="font-mono text-[#525B6B]">
-                                  ({obs.length} viewpoint(s))
-                                </span>
-                              </div>
-                              <span className="font-mono text-[10px] uppercase text-[#525B6B]">
-                                {res?.status ?? "single"}
-                              </span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
               </div>
             )}
-          </div>
-
-          {/* Explicit Phase S10 Physical Validation Disclosure */}
-          <div className="bg-[#FCF8EE] border border-[#92400E]/30 p-4 flex items-start gap-3">
-            <ShieldAlert className="w-4 h-4 text-[#92400E] shrink-0 mt-0.5" />
-            <div className="text-[12px] text-[#5A2D0C] leading-relaxed">
-              <strong className="font-semibold text-[#92400E]">
-                Spatial Validation Boundary (Phase S10 Pending):
-              </strong>{" "}
-              Planar homography and correlated Monte Carlo uncertainty propagation are verified on
-              synthetic calibrated scenes only. Physical mock-scene validation against tape-measured
-              ground truth remains <strong>PENDING</strong>; lens distortion, unmodelled camera
-              intrinsics, and non-planar elevation parallax are not compensated.
-            </div>
           </div>
         </>
       )}
