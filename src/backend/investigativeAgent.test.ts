@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildAgentCaseBrief,
   cleanAssistantResponse,
   executeAgentTool,
   extractValidCitedRefs,
@@ -389,3 +390,52 @@ test("runInvestigativeAgentTurn automatically continues when Groq stops with fin
     else process.env.GROQ_API_KEY = prevKey;
   }
 });
+
+test("buildAgentCaseBrief includes full verbatim notes up to budget and floor plan coordinates", () => {
+  const snap = buildHarborSnapshot();
+  const longText = `${snap.notes[0].content}\n${"Additional corridor observation details documented by scene photographer. ".repeat(15)}`;
+  snap.notes[0].content = longText;
+
+  const brief = buildAgentCaseBrief(snap);
+  assert.ok(brief.includes("FIELD NOTES (complete verbatim text):"));
+  assert.ok(brief.includes("Additional corridor observation details"));
+  assert.ok(brief.includes("KEY FACTS & WITNESS ACCOUNTS:"));
+  assert.ok(brief.includes("(0.42, 0.31) relative"));
+});
+
+test("predetermined assistant prompt questions produce thorough grounded answers even on deterministic fallback", async () => {
+  const snap = buildHarborSnapshot();
+
+  const q1 = await runInvestigativeAgentTurn({
+    snapshot: snap,
+    history: [],
+    userMessage: "What do you think happened here, and where do the records still leave room for doubt?",
+    useLlm: false,
+  });
+  assert.ok(q1.reply.includes("Direct observations & physical scene"));
+  assert.ok(q1.reply.includes("Where the record leaves room for doubt"));
+  assert.ok(q1.reply.includes("Serology confirmation"));
+  assert.ok(!q1.reply.includes("Let me know which thread"));
+
+  const q4 = await runInvestigativeAgentTurn({
+    snapshot: snap,
+    history: [],
+    userMessage: "How do the physical evidence and floor plan positions line up with the witness accounts?",
+    useLlm: false,
+  });
+  assert.equal(q4.tool_traces[0]?.tool, "query_spatial_evidence");
+  assert.ok(q4.reply.includes("Folding Knife"));
+  assert.ok(q4.reply.includes("0.42, 0.31"));
+  assert.ok(q4.reply.includes("Elena Bruness"));
+
+  const q3 = await runInvestigativeAgentTurn({
+    snapshot: snap,
+    history: [],
+    userMessage: "Where should we investigate further? Is there anything we might have overlooked?",
+    useLlm: false,
+  });
+  assert.ok(q3.reply.includes("timeline holds 3 event(s)"));
+  assert.ok(q3.reply.includes("Serology confirmation"));
+  assert.ok(q3.reply.includes("Areas worth checking next"));
+});
+

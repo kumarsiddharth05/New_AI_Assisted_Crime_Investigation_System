@@ -359,16 +359,21 @@ export function executeAgentTool(
       lead_investigator: snapshot.lead_investigator,
     };
     if (section === "all" || section === "notes") {
+      const noteBudget = section === "notes" ? 9_000 : 3_200;
+      const perNoteLimit = Math.max(800, Math.floor(noteBudget / Math.max(1, snapshot.notes.length)));
       out.field_notes = snapshot.notes.map((n) => ({
         ref: n.ref,
         note_type: n.note_type,
         author: n.author,
         created_at: n.created_at,
-        full_text: n.content,
+        full_text:
+          n.content.length > perNoteLimit
+            ? `${n.content.slice(0, perNoteLimit)}… [truncated; use search_field_notes for later passages]`
+            : n.content,
       }));
     }
     if (section === "all" || section === "context") {
-      out.context_entries = activeCtx.map((c) => ({
+      out.context_entries = activeCtx.slice(0, section === "context" ? 80 : 35).map((c) => ({
         ref: c.ref,
         category: c.category,
         attribution: c.attribution,
@@ -398,7 +403,7 @@ export function executeAgentTool(
     }
     if (section === "all") {
       out.entities = snapshot.entities;
-      out.timeline_events = snapshot.timeline_events;
+      out.timeline_events = snapshot.timeline_events.slice(0, 35);
     }
     return {
       data: out,
@@ -721,10 +726,15 @@ export function buildAgentCaseBrief(snapshot: AgentCaseSnapshot): string {
     }
   }
 
-  if (snapshot.notes.length > 0) {
-    lines.push("", "FIELD NOTES INDEX (use note-reading tools for complete verbatim text):");
-    for (const n of snapshot.notes) {
-      lines.push(`- [${n.ref}] ${n.note_type.replace(/_/g, " ")} by ${n.author}: ${n.content.slice(0, 320).replace(/\s+/g, " ")}${n.content.length > 320 ? "…" : ""}`);
+  const keyFacts = activeCtx.filter((c) => c.category !== "uncertainty");
+  if (keyFacts.length > 0) {
+    lines.push("", "KEY FACTS & WITNESS ACCOUNTS:");
+    for (const c of keyFacts.slice(0, 32)) {
+      const timeTag = c.temporal_expression ? ` @ ${c.temporal_expression}` : "";
+      const statusTag = c.verification_status === "auto_extracted" ? " [unverified]" : "";
+      lines.push(
+        `- [${c.ref}] (${c.category}${timeTag}${statusTag}, ${c.attribution || "unknown"}): ${c.content} (${c.source_ref})`
+      );
     }
   }
 
@@ -756,7 +766,7 @@ export function buildAgentCaseBrief(snapshot: AgentCaseSnapshot): string {
   }
 
   if (snapshot.spatial_planes.length > 0) {
-    lines.push("", "FLOORPLANS & DISTANCES:");
+    lines.push("", "FLOORPLANS, POSITIONS & DISTANCES:");
     for (const sp of snapshot.spatial_planes) {
       const scaleDesc =
         sp.calibration_state === "metric_calibrated" && sp.plane_width && sp.plane_length
@@ -765,8 +775,14 @@ export function buildAgentCaseBrief(snapshot: AgentCaseSnapshot): string {
       lines.push(
         `- [${sp.plane_ref}] ${sp.name}: ${scaleDesc}, ${sp.positions.length} exhibit(s), ${sp.measurements.length} measured distance(s)`
       );
+      for (const pos of sp.positions.slice(0, 16)) {
+        const coords = pos.plane_xy
+          ? `(${pos.plane_xy[0].toFixed(2)}, ${pos.plane_xy[1].toFixed(2)}) ${pos.unit}`
+          : "off-plane";
+        lines.push(`  • [${pos.evidence_ref}] ${pos.label}: ${coords}`);
+      }
       for (const m of sp.measurements.slice(0, 12)) {
-        lines.push(`  • [${m.ref}] ${m.from_label} ↔ ${m.to_label}: ${m.distance_m.toFixed(2)} m`);
+        lines.push(`  • [${m.ref}] ${m.from_label} ↔ ${m.to_label}: ${m.distance_m.toFixed(2)} m (${m.direction_label})`);
       }
     }
   }
@@ -779,6 +795,27 @@ export function buildAgentCaseBrief(snapshot: AgentCaseSnapshot): string {
     }
     for (const q of openQuestions) {
       lines.push(`- [Open question] ${q.question}`);
+    }
+  }
+
+  if (snapshot.notes.length > 0) {
+    const totalNoteChars = snapshot.notes.reduce((sum, n) => sum + n.content.length, 0);
+    const noteBudget = 5_200;
+    const allFit = totalNoteChars <= noteBudget;
+    lines.push(
+      "",
+      allFit
+        ? "FIELD NOTES (complete verbatim text):"
+        : "FIELD NOTES (key passages included; use search_field_notes only if a specific missing phrase is needed):"
+    );
+    const perNoteLimit = Math.max(900, Math.floor(noteBudget / snapshot.notes.length));
+    for (const n of snapshot.notes) {
+      const normalized = n.content.replace(/\s+/g, " ").trim();
+      const body =
+        normalized.length <= perNoteLimit
+          ? normalized
+          : `${normalized.slice(0, perNoteLimit)}…`;
+      lines.push(`- [${n.ref}] ${n.note_type.replace(/_/g, " ")} by ${n.author}: ${body}`);
     }
   }
 
@@ -945,7 +982,102 @@ function buildDeterministicAgentReply(
   const q = question.toLowerCase();
   const traces: AgentToolTrace[] = [];
 
-  if (/\b(compare|contradict|discrepanc|differ|conflict|versus|vs\.?|accounts?|table)\b/.test(q)) {
+  // 1. Physical evidence + floor plan positions + witness alignment
+  if (
+    /\b(floor\s*plan|floorplan|spatial|positions?|coordinat|distance|distances|line\s*up|physical\s+evidence|exhibits?|detections?)\b/.test(
+      q
+    )
+  ) {
+    const sp = executeAgentTool(snapshot, "query_spatial_evidence", {});
+    traces.push({ tool: "query_spatial_evidence", args: {}, summary: sp.summary });
+
+    const wantsAccounts = /\b(witness|account|accounts|claim|claims|statement|story|line\s*up|align)\b/.test(q);
+    type CompareAccountsShape = {
+      statements_a: Array<{ ref: string; attribution: string; content: string; time: string | null }>;
+      corroborating_records: Array<{ ref: string; category: string; content: string }>;
+    };
+    let cmpData: CompareAccountsShape | null = null;
+    if (wantsAccounts) {
+      const cmp = executeAgentTool(snapshot, "compare_accounts", { person_a: "" });
+      traces.push({ tool: "compare_accounts", args: { person_a: "" }, summary: cmp.summary });
+      cmpData = cmp.data as CompareAccountsShape;
+    }
+
+    const spData = sp.data as {
+      photos: AgentCasePhoto[];
+      evidence_items: AgentCaseEvidenceItem[];
+      unreviewed_detections_not_confirmed: Array<{ ref: string; photo_ref: string; label: string; confidence: number }>;
+      spatial_planes: AgentCaseSpatialSummary[];
+    };
+
+    const parts: string[] = [];
+    if (spData.evidence_items.length > 0) {
+      parts.push(
+        "Confirmed physical exhibits currently documented:\n" +
+          spData.evidence_items
+            .map(
+              (e) =>
+                `- ${e.label} (${e.ref}${e.photo_ref ? `, seen in ${e.photo_ref}` : ""})${e.notes ? ` — ${e.notes}` : ""}`
+            )
+            .join("\n")
+      );
+    } else {
+      parts.push("No physical exhibits have been confirmed in the photo log yet.");
+    }
+
+    if (spData.spatial_planes.length > 0) {
+      const planLines: string[] = [];
+      for (const pl of spData.spatial_planes) {
+        const dims =
+          pl.plane_width && pl.plane_length ? `${pl.plane_width}m × ${pl.plane_length}m` : pl.calibration_state;
+        planLines.push(`Floor Plan "${pl.name}" (${pl.plane_ref}, ${dims}):`);
+        for (const pos of pl.positions) {
+          const xy = pos.plane_xy
+            ? `at (${pos.plane_xy[0].toFixed(2)}, ${pos.plane_xy[1].toFixed(2)}) ${pos.unit}`
+            : "off the mapped floor region";
+          planLines.push(`- ${pos.label} (${pos.evidence_ref}) ${xy}`);
+        }
+        if (pl.measurements.length > 0) {
+          planLines.push("Estimated distances:");
+          for (const m of pl.measurements.slice(0, 8)) {
+            planLines.push(
+              `- ${m.from_label} ↔ ${m.to_label}: ${m.distance_m.toFixed(2)} m (${m.direction_label}, ${m.ref})`
+            );
+          }
+        }
+      }
+      parts.push(planLines.join("\n"));
+    } else {
+      parts.push("No 2D floor plan has been calibrated yet, so metric room distances cannot be checked against witness movements.");
+    }
+
+    if (spData.unreviewed_detections_not_confirmed.length > 0) {
+      parts.push(
+        `Unconfirmed detections still awaiting review: ` +
+          spData.unreviewed_detections_not_confirmed
+            .slice(0, 5)
+            .map((d) => `${d.label} on ${d.photo_ref} (${d.ref})`)
+            .join(", ") +
+          "."
+      );
+    }
+
+    if (cmpData && (cmpData.statements_a.length > 0 || cmpData.corroborating_records.length > 0)) {
+      const stmtLines = cmpData.statements_a
+        .slice(0, 5)
+        .map((s) => `- ${s.attribution || "Witness"}: ${s.content} (${s.ref})`);
+      if (stmtLines.length > 0) {
+        parts.push(
+          "Witness accounts to compare against those physical positions:\n" + stmtLines.join("\n")
+        );
+      }
+    }
+
+    return { reply: parts.join("\n\n"), toolTraces: traces };
+  }
+
+  // 2. Comparing accounts / contradictions / conflicting claims
+  if (/\b(compare|contradict|contradicts|discrepanc|differ|conflict|conflicting|versus|vs\.?|accounts?|table)\b/.test(q)) {
     const matchedPeople = snapshot.entities.filter(
       (e) =>
         q.includes(e.canonical_name.toLowerCase()) ||
@@ -955,12 +1087,12 @@ function buildDeterministicAgentReply(
     const pA = matchedPeople[0]?.canonical_name ?? "";
     const pB = matchedPeople[1]?.canonical_name ?? "";
     const res = executeAgentTool(snapshot, "compare_accounts", {
-      person_a: pA || "witness",
+      person_a: pA,
       person_b: pB,
     });
     traces.push({
       tool: "compare_accounts",
-      args: { person_a: pA || "witness", person_b: pB },
+      args: { person_a: pA, person_b: pB },
       summary: res.summary,
     });
 
@@ -993,10 +1125,20 @@ function buildDeterministicAgentReply(
     }
 
     if (allStmts.length === 0) {
-      return {
-        reply: "There aren't any attributed witness statements recorded in this case yet.",
-        toolTraces: traces,
+      const val = executeAgentTool(snapshot, "check_internal_validations", {});
+      traces.push({ tool: "check_internal_validations", args: {}, summary: val.summary });
+      const valData = val.data as {
+        documented_uncertainties: Array<{ ref: string; content: string }>;
+        unreviewed_context_count: number;
       };
+      const fallbackParts = ["There aren't any separate attributed witness statements recorded in this case yet."];
+      if (valData.documented_uncertainties.length > 0) {
+        fallbackParts.push(
+          "Documented uncertainties in the notes:\n" +
+            valData.documented_uncertainties.slice(0, 5).map((u) => `- ${u.content} (${u.ref})`).join("\n")
+        );
+      }
+      return { reply: fallbackParts.join("\n\n"), toolTraces: traces };
     }
 
     parts.push("Comparing the documented accounts in the file:");
@@ -1024,6 +1166,7 @@ function buildDeterministicAgentReply(
     return { reply: parts.join("\n\n"), toolTraces: traces };
   }
 
+  // 3. Specific person mentioned
   const mentionedPerson = snapshot.entities.find(
     (e) =>
       q.includes(e.canonical_name.toLowerCase()) ||
@@ -1098,7 +1241,12 @@ function buildDeterministicAgentReply(
     return { reply: out.join("\n\n"), toolTraces: traces };
   }
 
-  if (/\b(timeline|chronolog|time|sequence|when|reliab|gap|uncertain|missing|verify|investigat|overlook)\b/.test(q)) {
+  // 4. Timeline, gaps, unverified details, overlooked angles, and next steps
+  if (
+    /\b(timeline|chronolog|time|sequence|when|reliab|gap|gaps|uncertain|unverified|missing|verify|investigat|overlook|overlooked|follow[- ]?up|priorit|next|check|checks)\b/.test(
+      q
+    )
+  ) {
     const tl = executeAgentTool(snapshot, "query_timeline", {});
     const val = executeAgentTool(snapshot, "check_internal_validations", {});
     traces.push({ tool: "query_timeline", args: {}, summary: tl.summary });
@@ -1113,6 +1261,10 @@ function buildDeterministicAgentReply(
     const valData = val.data as {
       documented_uncertainties: Array<{ ref: string; content: string }>;
       conflicting_timeline_pairs: Array<[string, string]>;
+      unreviewed_context_count: number;
+      unreviewed_photo_detections_count: number;
+      unscaled_spatial_planes: Array<{ ref: string; name: string; calibration_state: string }>;
+      unresolved_open_questions: Array<{ question: string }>;
     };
 
     const out: string[] = [
@@ -1120,12 +1272,30 @@ function buildDeterministicAgentReply(
     ];
     if (valData.documented_uncertainties.length > 0) {
       out.push(
-        "The main open uncertainties in the notes are: " +
+        "Documented uncertainties and unverified threads in the notes:\n" +
           valData.documented_uncertainties
-            .slice(0, 5)
-            .map((u) => `${u.content} (${u.ref})`)
-            .join(" ")
+            .slice(0, 6)
+            .map((u) => `- ${u.content} (${u.ref})`)
+            .join("\n")
       );
+    }
+    const gaps: string[] = [];
+    if (valData.unreviewed_context_count > 0) {
+      gaps.push(`${valData.unreviewed_context_count} extracted note fact(s) are still unverified.`);
+    }
+    if (valData.unreviewed_photo_detections_count > 0) {
+      gaps.push(`${valData.unreviewed_photo_detections_count} photo detection(s) remain unreviewed.`);
+    }
+    if (valData.unscaled_spatial_planes.length > 0) {
+      gaps.push(
+        `Floor plan calibration is still unscaled (${valData.unscaled_spatial_planes.map((p) => p.ref).join(", ")}).`
+      );
+    }
+    for (const oq of valData.unresolved_open_questions.slice(0, 5)) {
+      gaps.push(oq.question);
+    }
+    if (gaps.length > 0) {
+      out.push("Areas worth checking next:\n" + gaps.map((g) => `- ${g}`).join("\n"));
     }
     if (tlData.events.length > 0) {
       out.push(
@@ -1139,19 +1309,92 @@ function buildDeterministicAgentReply(
     return { reply: out.join("\n\n"), toolTraces: traces };
   }
 
-  const full = executeAgentTool(snapshot, "get_full_case_records", { section: "notes" });
-  traces.push({ tool: "get_full_case_records", args: { section: "notes" }, summary: full.summary });
-  const notes = (full.data as { field_notes?: Array<{ ref: string; full_text: string }> }).field_notes ?? [];
-  if (notes.length > 0) {
+  // 5. Case reconstruction / "What do you think happened here" / "doubt" / thoughtful catch-all synthesis
+  const activeCtx = snapshot.context_entries.filter((c) => c.status === "active");
+  const hasAnyRecords =
+    snapshot.notes.length > 0 ||
+    activeCtx.length > 0 ||
+    snapshot.timeline_events.length > 0 ||
+    snapshot.evidence_items.length > 0;
+
+  if (!hasAnyRecords) {
     return {
-      reply: `In "${snapshot.title}", we currently have ${snapshot.notes.length} field note(s), ${snapshot.evidence_items.length} confirmed exhibit(s), and ${snapshot.timeline_events.length} timeline event(s). Let me know which thread, witness, or piece of evidence you'd like to dig into (${notes.map((n) => n.ref).join(", ")}).`,
+      reply: `There aren't any notes or evidence items recorded in "${snapshot.title}" yet. Once you add field notes or photos, we can examine them together.`,
       toolTraces: traces,
     };
   }
-  return {
-    reply: `There aren't any notes or evidence items recorded in "${snapshot.title}" yet. Once you add field notes or photos, we can examine them together.`,
-    toolTraces: traces,
+
+  const tl = executeAgentTool(snapshot, "query_timeline", {});
+  const val = executeAgentTool(snapshot, "check_internal_validations", {});
+  traces.push({ tool: "query_timeline", args: {}, summary: tl.summary });
+  traces.push({ tool: "check_internal_validations", args: {}, summary: val.summary });
+
+  if (snapshot.evidence_items.length > 0 || snapshot.spatial_planes.length > 0) {
+    const sp = executeAgentTool(snapshot, "query_spatial_evidence", {});
+    traces.push({ tool: "query_spatial_evidence", args: {}, summary: sp.summary });
+  }
+
+  const valData = val.data as {
+    documented_uncertainties: Array<{ ref: string; content: string }>;
+    unresolved_open_questions: Array<{ question: string }>;
+    unreviewed_context_count: number;
+    unreviewed_photo_detections_count: number;
   };
+
+  const directFacts = activeCtx.filter(
+    (c) => c.category !== "witness_statement" && c.category !== "uncertainty"
+  );
+  const witnessClaims = activeCtx.filter((c) => c.category === "witness_statement");
+
+  const sections: string[] = [];
+  sections.push(
+    `Looking across "${snapshot.title}", here is how the documented record stands so far:`
+  );
+
+  if (directFacts.length > 0 || snapshot.evidence_items.length > 0) {
+    const bullets: string[] = [];
+    for (const f of directFacts.slice(0, 4)) {
+      bullets.push(`- ${f.content} (${f.ref})`);
+    }
+    if (snapshot.evidence_items.length > 0) {
+      bullets.push(
+        `- Confirmed scene exhibits: ${snapshot.evidence_items
+          .map((e) => `${e.label} (${e.ref})`)
+          .join(", ")}.`
+      );
+    }
+    sections.push("**Direct observations & physical scene**\n" + bullets.join("\n"));
+  }
+
+  if (witnessClaims.length > 0 || snapshot.timeline_events.length > 0) {
+    const lines: string[] = [];
+    for (const w of witnessClaims.slice(0, 4)) {
+      lines.push(`- ${w.attribution || "Witness"}: ${w.content} (${w.ref})`);
+    }
+    for (const t of snapshot.timeline_events.slice(0, 4)) {
+      lines.push(`- ${t.time_label} (${t.precision}): ${t.description} (${t.ref})`);
+    }
+    sections.push("**Accounts & timeline anchors**\n" + lines.join("\n"));
+  }
+
+  const doubts: string[] = [];
+  for (const u of valData.documented_uncertainties.slice(0, 5)) {
+    doubts.push(`- ${u.content} (${u.ref})`);
+  }
+  for (const oq of valData.unresolved_open_questions.slice(0, 3)) {
+    doubts.push(`- ${oq.question}`);
+  }
+  if (valData.unreviewed_context_count > 0) {
+    doubts.push(`- ${valData.unreviewed_context_count} note fact(s) are still awaiting verification.`);
+  }
+  if (valData.unreviewed_photo_detections_count > 0) {
+    doubts.push(`- ${valData.unreviewed_photo_detections_count} photo detection(s) remain unreviewed.`);
+  }
+  if (doubts.length > 0) {
+    sections.push("**Where the record leaves room for doubt**\n" + doubts.join("\n"));
+  }
+
+  return { reply: sections.join("\n\n"), toolTraces: traces };
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,7 +1416,8 @@ HOW TO COMMUNICATE:
 - Maintain seamless continuity across turns — pick up threads naturally without repeating everything already discussed.
 
 AGENTIC RECORD LOOKUP:
-- Consult the provided tools autonomously whenever the brief lacks exact wording, full note passages, detailed witness comparisons, spatial coordinates/distances, unreviewed photo detections, or validation gaps. Feel free to make multiple tool calls across notes, people, timeline, and spatial evidence before answering.
+- If the active case snapshot already contains the facts, statements, timeline events, exhibits, floor plan coordinates, and field-note text needed to answer well, answer directly right away without redundant tool calls.
+- Consult the provided tools only when you need an exact missing passage, targeted witness cross-check, or unclipped inspection (search_field_notes, compare_accounts, get_person_profile, query_spatial_evidence, check_internal_validations). Avoid pulling the entire database dump when the case brief already holds what you need.
 - Never reveal or mention internal tool/function names, JSON fields, or database internals (never write names like query_timeline, check_internal_validations, get_person_profile, get_full_case_records, compare_accounts, or search_field_notes). Refer naturally to "the field notes", "the timeline", "witness statements", "the floor plan", or "case records".
 
 EVIDENCE DISCIPLINE & CITATIONS:

@@ -158,7 +158,7 @@ function parseRetryDelayMs(res: Response, attempt: number): number {
   if (retryAfter) {
     const sec = Number(retryAfter);
     if (Number.isFinite(sec) && sec > 0) {
-      return Math.min(8_000, Math.round(sec * 1000) + 200);
+      return Math.min(15_000, Math.round(sec * 1000) + 200);
     }
   }
   return Math.min(6_000, 1000 * Math.pow(2, attempt) + Math.round(Math.random() * 250));
