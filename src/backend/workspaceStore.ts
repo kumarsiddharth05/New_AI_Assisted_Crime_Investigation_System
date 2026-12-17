@@ -26,6 +26,7 @@ import {
   type AnalysisCategory,
   type SemanticGateCaseContext,
 } from "./groq.ts";
+import { getConfiguredProviders, isAnyLlmConfigured } from "./llmRouter.ts";
 import {
   buildSyntheticDemoScene,
   cropExhibitPng,
@@ -58,6 +59,7 @@ import { renderForensicReportPdf, type ReportConfig, type ReportRenderInput } fr
 import { isRoboflowConfigured, runRoboflowSam3Detection, segmentSceneSurfacesWithSam3 } from "./roboflow.ts";
 import {
   buildUnifiedTimeline,
+  isInvestigatorOrAuthor,
   runCoordinatedNoteExtraction,
   type EventTimeRole,
   type ExtractionCoverageReport,
@@ -74,6 +76,7 @@ import {
   runInvestigativeAgentTurn,
   type AgentCaseSnapshot,
   type AgentMessageRecord,
+  type AgentStreamCallbacks,
 } from "./investigativeAgent.ts";
 
 // ---------------------------------------------------------------------------
@@ -598,6 +601,12 @@ export class WorkspaceStore {
         measurement_count: c.measurements.length,
         note_count: c.notes.length,
         pending_extraction_count: c.extractionCandidates.filter((x) => x.status === "pending").length,
+        unverified_context_count: c.confirmedContext.filter(
+          (x) =>
+            x.status === "active" &&
+            x.verification_status !== "investigator_reviewed" &&
+            x.verification_status !== "corroborated"
+        ).length,
         confirmed_context_count: c.confirmedContext.filter((x) => x.status === "active").length,
         timeline_count: c.timeline.length,
         analysis_count: c.analysisSnapshots.length,
@@ -744,7 +753,16 @@ export class WorkspaceStore {
 
         const caseRec: CaseRecord = {
           ...raw,
-          entities: Array.isArray(raw.entities) ? raw.entities : [],
+          entities: (Array.isArray(raw.entities) ? raw.entities : []).filter(
+            (e: CaseEntityRecord) =>
+              !isInvestigatorOrAuthor(
+                e.canonical_name,
+                e.aliases ?? [],
+                e.role ?? "involved_individual",
+                raw.investigator ?? "",
+                raw.investigator
+              )
+          ),
           extractionCoverageByNote: raw.extractionCoverageByNote ?? {},
           autoSpatialMetadata: raw.autoSpatialMetadata ?? {},
           photos,
@@ -1574,6 +1592,12 @@ export class WorkspaceStore {
     return rec;
   }
 
+  deleteCase(caseId: string): boolean {
+    this.requireCase(caseId);
+    this.cases.delete(caseId);
+    return this.db.deleteCase(caseId);
+  }
+
   /**
    * Import one of the canonical JSON fixtures from `/cases/<fixtureId>.json` (e.g. C0..C14)
    * into the SQLite workspace so investigators can inspect & audit real project benchmark cases.
@@ -1641,6 +1665,7 @@ export class WorkspaceStore {
         attribution: String(t.source || "Unattributed"),
         temporal_expression: String(t.time || ""),
         status: "active",
+        verification_status: "investigator_reviewed",
         created_by: "Fixture Importer",
         created_at: now,
       });
@@ -2003,6 +2028,171 @@ export class WorkspaceStore {
       details: { label: ev.label, photo_refs: ev.photo_refs },
     });
     return ev;
+  }
+
+  deletePhoto(caseId: string, photoId: string): { deleted_photo_id: string } {
+    const caseRec = this.requireCase(caseId);
+    const photo = this.getPhoto(caseRec, photoId);
+
+    // 1. Remove photo & its detections
+    caseRec.photos = caseRec.photos.filter((p) => p.photo_id !== photo.photo_id);
+    const removedDetRefs = new Set(
+      caseRec.detections.filter((d) => d.photo_id === photo.photo_id).map((d) => d.ref)
+    );
+    caseRec.detections = caseRec.detections.filter((d) => d.photo_id !== photo.photo_id);
+
+    // 2. Unlink photo/detection references on existing confirmed evidence; remove evidence exclusive to this photo
+    const orphanedEvidenceRefs = new Set<string>();
+    const keptEvidence: typeof caseRec.evidence = [];
+    for (const ev of caseRec.evidence) {
+      const hadThisPhoto = ev.photo_refs.includes(photo.ref) || ev.photo_refs.includes(photo.photo_id);
+      const sourcedFromRemovedDet = Boolean(ev.source_det_ref && removedDetRefs.has(ev.source_det_ref));
+      ev.photo_refs = ev.photo_refs.filter((r) => r !== photo.ref && r !== photo.photo_id);
+      if (sourcedFromRemovedDet) {
+        ev.source_det_ref = null;
+      }
+      if ((sourcedFromRemovedDet || hadThisPhoto) && ev.photo_refs.length === 0) {
+        orphanedEvidenceRefs.add(ev.ref);
+      } else {
+        keptEvidence.push(ev);
+      }
+    }
+    caseRec.evidence = keptEvidence;
+
+    // 3. Remove position revisions & calibrations tied to this photo (or removed evidence)
+    const removedPosRevIds = new Set<string>();
+    const nextPositions: PositionEntry[] = [];
+    for (const pe of caseRec.positions) {
+      if (orphanedEvidenceRefs.has(pe.position.evidence_id)) {
+        for (const r of pe.revisions) removedPosRevIds.add(r.position_revision_id);
+        continue;
+      }
+      const keptRevs = pe.revisions.filter((r) => {
+        if (r.photo_id === photo.photo_id) {
+          removedPosRevIds.add(r.position_revision_id);
+          return false;
+        }
+        return true;
+      });
+      if (keptRevs.length > 0) {
+        if (!keptRevs.some((r) => r.position_revision_id === pe.position.current_revision_id)) {
+          pe.position.current_revision_id = keptRevs[keptRevs.length - 1].position_revision_id;
+        }
+        nextPositions.push({ position: pe.position, revisions: keptRevs });
+      }
+    }
+    caseRec.positions = nextPositions;
+
+    for (const [evId, sel] of Array.from(caseRec.exportSelections.entries())) {
+      if (removedPosRevIds.has(sel.position_revision_id) || orphanedEvidenceRefs.has(evId)) {
+        caseRec.exportSelections.delete(evId);
+      }
+    }
+
+    const removedPlaneIds = new Set<string>();
+    const remainingCalibrations: CalibrationEntry[] = [];
+    for (const cal of caseRec.calibrations) {
+      if (cal.calibration.photo_id === photo.photo_id) {
+        for (const revWrap of cal.revisions) {
+          caseRec.draftRectifiedPngs.delete(revWrap.revision.calibration_revision_id);
+          if (revWrap.revision.asset_id) {
+            caseRec.spatialAssets.delete(revWrap.revision.asset_id);
+            this.db.deleteManagedAsset(caseId, `${caseId}::${revWrap.revision.asset_id}`);
+          }
+        }
+        removedPlaneIds.add(cal.calibration.plane_id);
+      } else {
+        remainingCalibrations.push(cal);
+      }
+    }
+    caseRec.calibrations = remainingCalibrations;
+
+    // Remove auto-generated planes tied directly to this photo or orphaned by calibration removal
+    for (const [planeId, meta] of Object.entries(caseRec.autoSpatialMetadata)) {
+      if (meta.photo_id === photo.photo_id) {
+        removedPlaneIds.add(planeId);
+        delete caseRec.autoSpatialMetadata[planeId];
+      }
+    }
+    const stillReferencedPlanes = new Set(caseRec.calibrations.map((c) => c.calibration.plane_id));
+    const orphanedAutoPlanes = new Set(
+      Array.from(removedPlaneIds).filter((pid) => !stillReferencedPlanes.has(pid))
+    );
+    caseRec.planes = caseRec.planes.filter((p) => !orphanedAutoPlanes.has(p.plane.plane_id));
+
+    caseRec.measurements = caseRec.measurements.filter(
+      ({ measurement: m }) =>
+        !removedPosRevIds.has(m.position_revision_id_a) &&
+        !removedPosRevIds.has(m.position_revision_id_b) &&
+        !orphanedAutoPlanes.has(m.plane_id)
+    );
+
+    this.db.deleteManagedAsset(caseId, `${caseId}::${photo.photo_id}`);
+    this.persistCase(caseRec);
+    this.db.appendAuditEvent({
+      case_id: caseId,
+      entity_type: "photo",
+      entity_ref: photo.ref,
+      action: "deleted",
+      actor: caseRec.investigator,
+      details: { photo_id: photo.photo_id, removed_detections: removedDetRefs.size },
+    });
+    return { deleted_photo_id: photo.photo_id };
+  }
+
+  deleteEvidence(caseId: string, evRef: string): { deleted_evidence_ref: string } {
+    const caseRec = this.requireCase(caseId);
+    const idx = caseRec.evidence.findIndex((e) => e.ref === evRef);
+    if (idx < 0) throw new SpatialValidationError(`Evidence '${evRef}' not found.`, 404);
+    const [removed] = caseRec.evidence.splice(idx, 1);
+
+    // Unlink automated detections back to unreviewed, and delete manual mark detections created solely for this exhibit
+    const nextDetections = [];
+    for (const det of caseRec.detections) {
+      const matches =
+        det.evidence_ref === evRef || (removed.source_det_ref && det.ref === removed.source_det_ref);
+      if (matches) {
+        if (
+          det.source_model === "investigator_manual_annotation" ||
+          det.source_model === "manual"
+        ) {
+          continue;
+        }
+        det.evidence_ref = null;
+        det.disposition = "unreviewed";
+        det.reviewed_by = null;
+        det.reviewed_at = null;
+      }
+      nextDetections.push(det);
+    }
+    caseRec.detections = nextDetections;
+
+    // Remove spatial positions & measurements referencing this evidence
+    const removedPosRevIds = new Set<string>();
+    caseRec.positions = caseRec.positions.filter((pe) => {
+      if (pe.position.evidence_id === evRef) {
+        for (const r of pe.revisions) removedPosRevIds.add(r.position_revision_id);
+        return false;
+      }
+      return true;
+    });
+    caseRec.measurements = caseRec.measurements.filter(
+      ({ measurement: m }) =>
+        !removedPosRevIds.has(m.position_revision_id_a) &&
+        !removedPosRevIds.has(m.position_revision_id_b)
+    );
+    caseRec.exportSelections.delete(evRef);
+
+    this.persistCase(caseRec);
+    this.db.appendAuditEvent({
+      case_id: caseId,
+      entity_type: "evidence",
+      entity_ref: evRef,
+      action: "deleted",
+      actor: caseRec.investigator,
+      details: { label: removed.label },
+    });
+    return { deleted_evidence_ref: evRef };
   }
 
   /**
@@ -2372,18 +2562,27 @@ export class WorkspaceStore {
       noteText: note.text,
       noteType: note.note_type,
       author: note.author,
+      investigator: caseRec.investigator,
       useGroq: opts?.use_groq !== false,
       fetchImpl: opts?.fetchImpl,
     });
 
     const now = new Date().toISOString();
 
-    // 1. Merge extracted entities cleanly into caseRec.entities (idempotent by canonical name)
+    // 1. Merge extracted entities cleanly into caseRec.entities (idempotent by canonical name, excluding investigator/author)
     const entityByKey = new Map<string, CaseEntityRecord>(
-      caseRec.entities.map((e) => [e.canonical_name.toLowerCase(), e])
+      caseRec.entities
+        .filter(
+          (e) =>
+            !isInvestigatorOrAuthor(e.canonical_name, e.aliases, e.role, note.author, caseRec.investigator)
+        )
+        .map((e) => [e.canonical_name.toLowerCase(), e])
     );
     let entSeq = caseRec.entities.length;
     for (const ent of result.entities) {
+      if (isInvestigatorOrAuthor(ent.canonical_name, ent.aliases, ent.role, note.author, caseRec.investigator)) {
+        continue;
+      }
       const key = ent.canonical_name.trim().toLowerCase();
       if (!key) continue;
       const existing = entityByKey.get(key);
@@ -2583,6 +2782,40 @@ export class WorkspaceStore {
     return ctx;
   }
 
+  verifyAllContextEntries(
+    caseId: string,
+    actor?: string
+  ): { verified_count: number; confirmed_context: ConfirmedContextRecord[] } {
+    const caseRec = this.requireCase(caseId);
+    let verifiedCount = 0;
+    for (const ctx of caseRec.confirmedContext) {
+      if (
+        ctx.status === "active" &&
+        ctx.verification_status !== "investigator_reviewed" &&
+        ctx.verification_status !== "corroborated"
+      ) {
+        ctx.verification_status = "investigator_reviewed";
+        ctx.needs_review = false;
+        verifiedCount += 1;
+      }
+    }
+    if (verifiedCount > 0) {
+      const unified = buildUnifiedTimeline(caseRec.confirmedContext);
+      caseRec.timeline = unified.events;
+      caseRec.overlappingTimelinePairs = unified.overlapping_pairs;
+      this.persistCase(caseRec);
+      this.db.appendAuditEvent({
+        case_id: caseId,
+        entity_type: "confirmed_context",
+        entity_ref: "all_active",
+        action: "verified_all_context",
+        actor: actor ?? caseRec.investigator,
+        details: { verified_count: verifiedCount },
+      });
+    }
+    return { verified_count: verifiedCount, confirmed_context: caseRec.confirmedContext };
+  }
+
   reviewExtractionCandidate(
     caseId: string,
     candidateId: string,
@@ -2638,6 +2871,7 @@ export class WorkspaceStore {
         attribution: finalAttribution,
         temporal_expression: cand.temporal_expression,
         status: "active",
+        verification_status: "investigator_reviewed",
         created_by: actor,
         created_at: now,
       };
@@ -2692,6 +2926,7 @@ export class WorkspaceStore {
       attribution: String(params.attribution || actor).trim(),
       temporal_expression: params.temporal_expression ?? null,
       status: "active",
+      verification_status: "investigator_reviewed",
       created_by: actor,
       created_at: now,
     };
@@ -3150,7 +3385,7 @@ export class WorkspaceStore {
     const caseRec = this.requireCase(caseId);
     const cleaned = String(ref || "").trim();
 
-    const ev = caseRec.evidence.find((e) => e.ref === cleaned);
+    const ev = caseRec.evidence.find((e) => e.ref === cleaned || e.ref === `evidence.${cleaned}`);
     if (ev) {
       const pos = caseRec.positions
         .flatMap((p) => p.revisions)
@@ -3176,7 +3411,12 @@ export class WorkspaceStore {
       };
     }
 
-    const note = caseRec.notes.find((n) => n.ref === cleaned || n.ref === cleaned.replace(/^notes\./, "note."));
+    const note = caseRec.notes.find(
+      (n) =>
+        n.ref === cleaned ||
+        n.ref === cleaned.replace(/^notes\./, "note.") ||
+        n.ref === `note.${cleaned}`
+    );
     if (note) {
       return {
         kind: "note",
@@ -3212,7 +3452,7 @@ export class WorkspaceStore {
       };
     }
 
-    const det = caseRec.detections.find((d) => d.ref === cleaned);
+    const det = caseRec.detections.find((d) => d.ref === cleaned || d.ref === `det.${cleaned}`);
     if (det) {
       return {
         kind: "detection",
@@ -3230,7 +3470,7 @@ export class WorkspaceStore {
       };
     }
 
-    const tl = caseRec.timeline.find((t) => t.ref === cleaned);
+    const tl = caseRec.timeline.find((t) => t.ref === cleaned || t.ref === `timeline.${cleaned}`);
     if (tl) {
       return {
         kind: "timeline",
@@ -3247,12 +3487,36 @@ export class WorkspaceStore {
       };
     }
 
-    const pl = caseRec.planes.find((p) => p.plane.plane_id === cleaned);
+    const ctx = caseRec.confirmedContext.find((c) => {
+      const normalized = c.context_id.startsWith("context.") ? c.context_id : `context.${c.context_id}`;
+      return c.context_id === cleaned || normalized === cleaned || normalized === `context.${cleaned}`;
+    });
+    if (ctx) {
+      const ctxRef = ctx.context_id.startsWith("context.") ? ctx.context_id : `context.${ctx.context_id}`;
+      return {
+        kind: "context",
+        ref: ctxRef,
+        title: `Case Record ${ctx.context_id} (${ctx.category.replace(/_/g, " ")})`,
+        authority: `${ctx.attribution || "Recorded Entry"} · ${(ctx.verification_status ?? "auto_extracted").replace(/_/g, " ")}`,
+        tab: "chronology",
+        summary: ctx.content,
+        fields: {
+          "Source Ref": ctx.source_ref || "Unknown",
+          "Attribution": ctx.attribution || "Unspecified",
+          "Time Mention": ctx.temporal_expression ?? "None",
+          "Excerpt": ctx.source_excerpt || "—",
+        },
+      };
+    }
+
+    const pl = caseRec.planes.find(
+      (p) => p.plane.plane_id === cleaned || `plane.${p.plane.plane_id}` === cleaned
+    );
     if (pl) {
       const curRev = pl.revisions[pl.revisions.length - 1];
       return {
         kind: "plane",
-        ref: pl.plane.plane_id,
+        ref: `plane.${pl.plane.plane_id}`,
         title: `Spatial Plane ${pl.plane.name}`,
         authority: `Plane Revision ${curRev.plane_revision_id} (${curRev.status})`,
         tab: "spatial",
@@ -3289,12 +3553,14 @@ export class WorkspaceStore {
       }
     }
 
-    const meas = caseRec.measurements.find((m) => m.measurement.measurement_id === cleaned);
+    const meas = caseRec.measurements.find(
+      (m) => m.measurement.measurement_id === cleaned || `measurement.${m.measurement.measurement_id}` === cleaned
+    );
     if (meas) {
       const m = meas.measurement;
       return {
         kind: "measurement",
-        ref: m.measurement_id,
+        ref: `measurement.${m.measurement_id}`,
         title: `Planar Distance ${m.measurement_id} (${m.distance_m.toFixed(3)} m)`,
         authority: "Calibrated Metric Measurement",
         tab: "spatial",
@@ -4100,6 +4366,7 @@ export class WorkspaceStore {
       plane_name?: string;
       known_width_m?: number | null;
       known_length_m?: number | null;
+      require_dimensions?: boolean;
       use_sam3_surfaces?: boolean;
       actor?: string;
       fetchImpl?: typeof fetch;
@@ -4108,6 +4375,17 @@ export class WorkspaceStore {
     const caseRec = this.requireCase(caseId);
     const photo = this.getPhoto(caseRec, photoId);
     const actor = opts?.actor ?? caseRec.investigator;
+
+    if (opts?.require_dimensions) {
+      const w = opts.known_width_m;
+      const l = opts.known_length_m;
+      if (w == null || l == null || !Number.isFinite(w) || !Number.isFinite(l) || w <= 0 || l <= 0) {
+        throw new SpatialValidationError(
+          "Floor plan width and length in meters are required and must be positive numbers.",
+          400
+        );
+      }
+    }
 
     // Ensure canonical RGB pixels are available
     let rgb = photo.rgb;
@@ -4134,7 +4412,7 @@ export class WorkspaceStore {
       surfaceSegments = surfRes.segments;
     }
 
-    // 2. Collect confirmed exhibits linked to this photograph (respecting authority firewall)
+    // 2. Collect ONLY detected and approved (confirmed) exhibits linked to this photograph
     const detByRef = new Map(caseRec.detections.map((d) => [d.ref, d]));
     const photoExhibits = caseRec.evidence
       .filter((ev) => ev.photo_refs.includes(photo.ref) || (ev.source_det_ref && detByRef.get(ev.source_det_ref)?.photo_id === photo.photo_id))
@@ -4143,7 +4421,7 @@ export class WorkspaceStore {
           (ev.source_det_ref ? detByRef.get(ev.source_det_ref) : null) ??
           caseRec.detections.find((d) => d.photo_id === photo.photo_id && d.evidence_ref === ev.ref) ??
           null;
-        if (!det) return null;
+        if (!det || det.photo_id !== photo.photo_id || det.disposition !== "confirmed") return null;
         return {
           evidence_id: ev.ref,
           evidence_ref: ev.ref,
@@ -4167,28 +4445,98 @@ export class WorkspaceStore {
       knownLengthM: opts?.known_length_m ?? null,
     });
 
-    // 4. Create or reuse a confirmed Plane for this photo
+    // 4. Create or update the confirmed Plane for this specific source photo
     const planeLabel =
       opts?.plane_name?.trim() ||
       `${photo.room ? `${photo.room.replace(/_/g, " ")} ` : ""}Floor Plan (${photo.photo_id})`;
 
-    const createdPlane = this.createPlane(caseId, {
-      name: planeLabel,
-      surface_type: "floor",
-      room: photo.room || null,
-      description:
-        proposal.calibration_state === "metric_calibrated"
-          ? `Automatically generated 2D floorplan (${proposal.plane_width} m × ${proposal.plane_length} m metric scale).`
-          : `Automatically generated unscaled 2D floorplan from ${photo.ref}.`,
-      calibration_state: proposal.calibration_state,
-      width_m: proposal.calibration_state === "metric_calibrated" ? proposal.plane_width : null,
-      length_m: proposal.calibration_state === "metric_calibrated" ? proposal.plane_length : null,
-      aspect_ratio: proposal.calibration_state === "rectified_unscaled" ? proposal.plane_width / Math.max(0.01, proposal.plane_length) : null,
-      confirm: true,
-      actor,
-    });
+    const existingAutoPlaneId =
+      Object.entries(caseRec.autoSpatialMetadata).find(([, meta]) => meta.photo_id === photo.photo_id)?.[0] ?? null;
+    const existingPlaneEntry = existingAutoPlaneId
+      ? caseRec.planes.find((p) => p.plane.plane_id === existingAutoPlaneId)
+      : undefined;
 
-    const planeId = createdPlane.plane.plane_id;
+    let planeId: string;
+    if (existingPlaneEntry) {
+      planeId = existingPlaneEntry.plane.plane_id;
+      const revNum = existingPlaneEntry.revisions.length + 1;
+      const revId = `${planeId}.R${revNum}`;
+      const rev: PlaneRevisionRecord = {
+        plane_revision_id: revId,
+        plane_id: planeId,
+        revision_number: revNum,
+        status: "confirmed",
+        calibration_state: proposal.calibration_state,
+        width_m: proposal.calibration_state === "metric_calibrated" ? proposal.plane_width : null,
+        length_m: proposal.calibration_state === "metric_calibrated" ? proposal.plane_length : null,
+        aspect_ratio:
+          proposal.calibration_state === "rectified_unscaled"
+            ? proposal.plane_width / Math.max(0.01, proposal.plane_length)
+            : null,
+        unit: proposal.calibration_state === "metric_calibrated" ? "meters" : "relative",
+        created_by: actor,
+        created_at: new Date().toISOString(),
+      };
+      existingPlaneEntry.plane.name = planeLabel;
+      existingPlaneEntry.plane.room = photo.room || null;
+      existingPlaneEntry.plane.description =
+        proposal.calibration_state === "metric_calibrated"
+          ? `Automatically generated 2D floor plan (${proposal.plane_width} m × ${proposal.plane_length} m metric scale).`
+          : `Automatically generated unscaled 2D floor plan from ${photo.ref}.`;
+      existingPlaneEntry.plane.current_revision_id = revId;
+      existingPlaneEntry.revisions.push(rev);
+
+      // Clear prior positions & measurements on this plane so regeneration produces clean updated coordinates & distances
+      const stalePosRevIds = new Set<string>();
+      const nextPositions: PositionEntry[] = [];
+      for (const pe of caseRec.positions) {
+        const keptRevs = pe.revisions.filter((r) => {
+          if (r.plane_id === planeId) {
+            stalePosRevIds.add(r.position_revision_id);
+            return false;
+          }
+          return true;
+        });
+        if (keptRevs.length > 0) {
+          if (!keptRevs.some((r) => r.position_revision_id === pe.position.current_revision_id)) {
+            pe.position.current_revision_id = keptRevs[keptRevs.length - 1].position_revision_id;
+          }
+          nextPositions.push({ position: pe.position, revisions: keptRevs });
+        }
+      }
+      caseRec.positions = nextPositions;
+      caseRec.measurements = caseRec.measurements.filter(
+        ({ measurement: m }) =>
+          m.plane_id !== planeId &&
+          !stalePosRevIds.has(m.position_revision_id_a) &&
+          !stalePosRevIds.has(m.position_revision_id_b)
+      );
+      for (const [evId, sel] of Array.from(caseRec.exportSelections.entries())) {
+        if (stalePosRevIds.has(sel.position_revision_id)) {
+          caseRec.exportSelections.delete(evId);
+        }
+      }
+    } else {
+      const createdPlane = this.createPlane(caseId, {
+        name: planeLabel,
+        surface_type: "floor",
+        room: photo.room || null,
+        description:
+          proposal.calibration_state === "metric_calibrated"
+            ? `Automatically generated 2D floor plan (${proposal.plane_width} m × ${proposal.plane_length} m metric scale).`
+            : `Automatically generated unscaled 2D floor plan from ${photo.ref}.`,
+        calibration_state: proposal.calibration_state,
+        width_m: proposal.calibration_state === "metric_calibrated" ? proposal.plane_width : null,
+        length_m: proposal.calibration_state === "metric_calibrated" ? proposal.plane_length : null,
+        aspect_ratio:
+          proposal.calibration_state === "rectified_unscaled"
+            ? proposal.plane_width / Math.max(0.01, proposal.plane_length)
+            : null,
+        confirm: true,
+        actor,
+      });
+      planeId = createdPlane.plane.plane_id;
+    }
 
     // 5. Create and confirm the perspective calibration revision
     const draftCal = this.createCalibrationDraft(caseId, {
@@ -4248,11 +4596,11 @@ export class WorkspaceStore {
       mappedRevisions.push(posConfirmed);
     }
 
-    // 7. If metric-calibrated AND >= 2 floor exhibits are mapped inside supported region, compute clean deduplicated pairwise distances
+    // 7. If metric-calibrated AND >= 2 floor exhibits are mapped, automatically compute estimated pairwise distances
     const autoMeasurements: MeasurementRecord[] = [];
     if (proposal.calibration_state === "metric_calibrated") {
       const validOnPlane = mappedRevisions.filter((r) => !r.off_plane_flag && r.placement_status === "mapped");
-      if (validOnPlane.length >= 2 && validOnPlane.length <= 5) {
+      if (validOnPlane.length >= 2 && validOnPlane.length <= 20) {
         for (let i = 0; i < validOnPlane.length; i++) {
           for (let j = i + 1; j < validOnPlane.length; j++) {
             try {
@@ -4325,13 +4673,42 @@ export class WorkspaceStore {
     const caseRec = this.requireCase(caseId);
     const validRefs = new Set<string>();
 
-    for (const n of caseRec.notes) validRefs.add(n.ref);
-    for (const c of caseRec.confirmedContext) validRefs.add(c.context_id);
-    for (const t of caseRec.timeline) validRefs.add(t.ref);
-    for (const p of caseRec.photos) validRefs.add(p.ref);
-    for (const e of caseRec.evidence) validRefs.add(e.ref);
-    for (const pl of caseRec.planes) validRefs.add(`plane.${pl.plane.plane_id}`);
-    for (const m of caseRec.measurements) validRefs.add(`measurement.${m.measurement.measurement_id}`);
+    for (const n of caseRec.notes) {
+      validRefs.add(n.ref);
+      if (n.ref.includes(".")) validRefs.add(n.ref.split(".")[1]);
+    }
+    for (const c of caseRec.confirmedContext) {
+      validRefs.add(c.context_id);
+      if (c.context_id.startsWith("context.")) {
+        validRefs.add(c.context_id.slice("context.".length));
+      } else {
+        validRefs.add(`context.${c.context_id}`);
+      }
+    }
+    for (const t of caseRec.timeline) {
+      validRefs.add(t.ref);
+      if (t.ref.includes(".")) validRefs.add(t.ref.split(".")[1]);
+    }
+    for (const p of caseRec.photos) {
+      validRefs.add(p.ref);
+      validRefs.add(p.photo_id);
+    }
+    for (const d of caseRec.detections) {
+      validRefs.add(d.ref);
+      if (d.ref.includes(".")) validRefs.add(d.ref.split(".")[1]);
+    }
+    for (const e of caseRec.evidence) {
+      validRefs.add(e.ref);
+      if (e.ref.includes(".")) validRefs.add(e.ref.split(".")[1]);
+    }
+    for (const pl of caseRec.planes) {
+      validRefs.add(pl.plane.plane_id);
+      validRefs.add(`plane.${pl.plane.plane_id}`);
+    }
+    for (const m of caseRec.measurements) {
+      validRefs.add(m.measurement.measurement_id);
+      validRefs.add(`measurement.${m.measurement.measurement_id}`);
+    }
 
     const evLabelByRef = new Map(caseRec.evidence.map((e) => [e.ref, e.label]));
     const posRevById = new Map<string, PositionRevisionRecord>();
@@ -4404,7 +4781,7 @@ export class WorkspaceStore {
       entities: caseRec.entities,
       context_entries: caseRec.confirmedContext.map((c) => ({
         context_id: c.context_id,
-        ref: c.context_id,
+        ref: c.context_id.startsWith("context.") ? c.context_id : `context.${c.context_id}`,
         category: c.category,
         content: c.content,
         source_ref: c.source_ref,
@@ -4426,8 +4803,18 @@ export class WorkspaceStore {
         photo_id: p.photo_id,
         ref: p.ref,
         label: p.original_filename || p.room || p.photo_id,
+        room: p.room,
+        standpoint: p.standpoint,
         width: p.canonical_width,
         height: p.canonical_height,
+      })),
+      detections: caseRec.detections.map((d) => ({
+        ref: d.ref,
+        photo_ref: `photo.${d.photo_id}`,
+        label: d.label,
+        confidence: d.confidence,
+        disposition: d.disposition,
+        evidence_ref: d.evidence_ref,
       })),
       evidence_items: caseRec.evidence.map((e) => ({
         evidence_id: e.ref,
@@ -4439,13 +4826,21 @@ export class WorkspaceStore {
         notes: e.description ?? "",
       })),
       spatial_planes: spatialPlanes,
+      open_questions: caseRec.openQuestions.map((q) => ({
+        question_id: q.question_id,
+        question: `${q.title}: ${q.current_gap}${q.recommended_step ? ` (Next: ${q.recommended_step})` : ""}`,
+        resolved: q.resolved,
+        resolution_note: q.resolved_initials
+          ? `Resolved by ${q.resolved_initials}${q.resolved_date ? ` on ${q.resolved_date}` : ""}`
+          : null,
+      })),
       valid_refs: validRefs,
     };
   }
 
   getAgentMessages(caseId: string): AgentMessageRecord[] {
     this.requireCase(caseId);
-    return this.db.listAgentMessages(caseId, 100);
+    return this.db.listAgentMessages(caseId, 500);
   }
 
   clearAgentMessages(caseId: string): void {
@@ -4456,7 +4851,7 @@ export class WorkspaceStore {
   async sendAgentMessageAsync(
     caseId: string,
     userMessage: string,
-    opts?: { use_llm?: boolean; fetchImpl?: typeof fetch }
+    opts?: { use_llm?: boolean; fetchImpl?: typeof fetch; callbacks?: AgentStreamCallbacks }
   ): Promise<{
     user_message: AgentMessageRecord;
     assistant_message: AgentMessageRecord;
@@ -4469,7 +4864,7 @@ export class WorkspaceStore {
       throw new SpatialValidationError("Please enter a question for the investigative assistant.");
     }
 
-    const existingHistory = this.db.listAgentMessages(caseId, 50);
+    const existingHistory = this.db.listAgentMessages(caseId, 40);
     const userNow = new Date().toISOString();
     const userRec: AgentMessageRecord = {
       message_id: `MSG_U_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -4490,6 +4885,7 @@ export class WorkspaceStore {
       userMessage: trimmed,
       useLlm: opts?.use_llm !== false,
       fetchImpl: opts?.fetchImpl,
+      callbacks: opts?.callbacks,
     });
 
     const assistantRec: AgentMessageRecord = {
@@ -4745,6 +5141,23 @@ export class WorkspaceStore {
           content: c.content,
           source_ref: c.source_ref,
           attribution: c.attribution,
+        })),
+      entities: caseRec.entities
+        .filter(
+          (e) =>
+            !isInvestigatorOrAuthor(
+              e.canonical_name,
+              e.aliases,
+              e.role,
+              caseRec.investigator,
+              caseRec.investigator
+            )
+        )
+        .map((e) => ({
+          canonical_name: e.canonical_name,
+          aliases: e.aliases,
+          role: e.role,
+          attributes: e.attributes,
         })),
       timeline: caseRec.timeline.map((t) => ({
         ref: t.ref,
@@ -5097,6 +5510,8 @@ export class WorkspaceStore {
         source_fingerprint_sha256: liveFingerprint,
       },
       integrations: {
+        llm_configured: isAnyLlmConfigured(),
+        configured_providers: getConfiguredProviders(),
         groq_configured: isGroqConfigured(),
         groq_model: getGroqModelName(),
         roboflow_configured: isRoboflowConfigured(),
@@ -5143,14 +5558,23 @@ export class WorkspaceStore {
           : null,
       })),
       notes: caseRec.notes,
-      entities: caseRec.entities,
+      entities: caseRec.entities.filter(
+        (e) =>
+          !isInvestigatorOrAuthor(
+            e.canonical_name,
+            e.aliases,
+            e.role,
+            caseRec.investigator,
+            caseRec.investigator
+          )
+      ),
       extraction_candidates: caseRec.extractionCandidates,
       confirmed_context: caseRec.confirmedContext,
       extraction_coverage: caseRec.extractionCoverageByNote,
       timeline: caseRec.timeline,
       overlapping_timeline_pairs: caseRec.overlappingTimelinePairs,
       auto_spatial_metadata: caseRec.autoSpatialMetadata,
-      agent_messages: this.db.listAgentMessages(caseId, 100),
+      agent_messages: this.db.listAgentMessages(caseId, 500),
       analysis: {
         latest: latestAnalysis
           ? {

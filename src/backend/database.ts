@@ -151,6 +151,32 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
       CREATE INDEX IF NOT EXISTS idx_agent_messages_case ON agent_messages(case_id, created_at);
     `,
   },
+  {
+    version: 6,
+    name: "006_case_scoped_entities",
+    sql: `
+      CREATE TABLE IF NOT EXISTS case_entities_v2 (
+        entity_id TEXT NOT NULL,
+        case_id TEXT NOT NULL,
+        canonical_name TEXT NOT NULL,
+        aliases_json TEXT NOT NULL DEFAULT '[]',
+        role TEXT NOT NULL DEFAULT 'involved_individual',
+        attributes_json TEXT NOT NULL DEFAULT '[]',
+        source_ref TEXT NOT NULL,
+        source_excerpt TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (case_id, entity_id),
+        FOREIGN KEY (case_id) REFERENCES cases(case_id) ON DELETE RESTRICT
+      );
+      INSERT OR IGNORE INTO case_entities_v2
+        (entity_id, case_id, canonical_name, aliases_json, role, attributes_json, source_ref, source_excerpt, created_at)
+      SELECT entity_id, case_id, canonical_name, aliases_json, role, attributes_json, source_ref, source_excerpt, created_at
+      FROM case_entities;
+      DROP TABLE case_entities;
+      ALTER TABLE case_entities_v2 RENAME TO case_entities;
+      CREATE INDEX IF NOT EXISTS idx_entities_case ON case_entities(case_id);
+    `,
+  },
 ];
 
 export class InvestigationDatabase {
@@ -427,6 +453,51 @@ export class InvestigationDatabase {
     return fs.readFileSync(absPath);
   }
 
+  deleteManagedAsset(caseId: string, assetKey: string): void {
+    const row = this.db
+      .prepare("SELECT relative_path FROM managed_assets WHERE case_id = ? AND asset_key = ?")
+      .get(caseId, assetKey) as { relative_path: string } | undefined;
+    this.db.prepare("DELETE FROM managed_assets WHERE case_id = ? AND asset_key = ?").run(caseId, assetKey);
+    if (row && this.assetsDir) {
+      try {
+        const absPath = this.safeAssetPath(row.relative_path);
+        if (fs.existsSync(absPath)) {
+          fs.unlinkSync(absPath);
+        }
+      } catch {
+        // Ignore missing/invalid path errors on cleanup
+      }
+    }
+  }
+
+  deleteCase(caseId: string): boolean {
+    const existing = this.db.prepare("SELECT case_id FROM cases WHERE case_id = ?").get(caseId);
+    if (!existing) return false;
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db.prepare("DELETE FROM agent_messages WHERE case_id = ?").run(caseId);
+      this.db.prepare("DELETE FROM case_entities WHERE case_id = ?").run(caseId);
+      this.db.prepare("DELETE FROM report_revisions WHERE case_id = ?").run(caseId);
+      this.db.prepare("DELETE FROM managed_assets WHERE case_id = ?").run(caseId);
+      this.db.prepare("DELETE FROM audit_events WHERE case_id = ?").run(caseId);
+      this.db.prepare("DELETE FROM case_snapshots WHERE case_id = ?").run(caseId);
+      this.db.prepare("DELETE FROM case_counters WHERE case_id = ?").run(caseId);
+      this.db.prepare("DELETE FROM cases WHERE case_id = ?").run(caseId);
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+    if (this.assetsDir) {
+      const caseDir = path.resolve(this.assetsDir, "cases", caseId);
+      const baseDir = path.resolve(this.assetsDir);
+      if (caseDir.startsWith(baseDir + path.sep) && fs.existsSync(caseDir)) {
+        fs.rmSync(caseDir, { recursive: true, force: true });
+      }
+    }
+    return true;
+  }
+
   persistReportRevisionRow(params: {
     report_revision_id: string;
     case_id: string;
@@ -574,7 +645,7 @@ export class InvestigationDatabase {
       );
   }
 
-  listAgentMessages(caseId: string, limit = 100): Array<{
+  listAgentMessages(caseId: string, limit = 500): Array<{
     message_id: string;
     case_id: string;
     role: "user" | "assistant";

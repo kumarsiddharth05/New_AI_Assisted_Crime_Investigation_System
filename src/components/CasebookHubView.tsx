@@ -6,6 +6,7 @@ import {
   FilePlus2,
   FlaskConical,
   FolderDown,
+  Trash2,
 } from "lucide-react";
 import { api } from "../api.ts";
 import type { CaseListItem, FixtureSummary } from "../types.ts";
@@ -28,8 +29,8 @@ const SIMPLE_STEPS = [
   },
   {
     idx: "02",
-    title: "Generate a 2D Floorplan",
-    body: "Turn a scene photo into a top-down layout of floor-level evidence, with optional room dimensions for distances.",
+    title: "Generate a 2D Floor Plan",
+    body: "Turn a scene photo into a top-down layout of floor-level evidence, with room dimensions for distances.",
   },
   {
     idx: "03",
@@ -56,13 +57,13 @@ export const CasebookHubView: React.FC<CasebookHubViewProps> = ({
   const [showOptionalFields, setShowOptionalFields] = useState(false);
   const [showSampleCases, setShowSampleCases] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [confirmRemoveCaseId, setConfirmRemoveCaseId] = useState<string | null>(null);
 
   const [title, setTitle] = useState("");
   const [location, setLocation] = useState("");
   const [investigator, setInvestigator] = useState("");
   const [caseType, setCaseType] = useState("general_investigation");
   const [windowStart, setWindowStart] = useState("");
-  const [windowEnd, setWindowEnd] = useState("");
   const [description, setDescription] = useState("");
 
   const realCases = useMemo(() => cases.filter((c) => !c.is_demo_case), [cases]);
@@ -79,14 +80,13 @@ export const CasebookHubView: React.FC<CasebookHubViewProps> = ({
         investigator: investigator.trim() || undefined,
         case_type: caseType,
         incident_window_start: windowStart.trim() || null,
-        incident_window_end: windowEnd.trim() || null,
+        incident_window_end: null,
         description: description.trim() || undefined,
       });
       setTitle("");
       setLocation("");
       setInvestigator("");
       setWindowStart("");
-      setWindowEnd("");
       setDescription("");
       setShowOptionalFields(false);
       setShowCreateForm(false);
@@ -219,7 +219,7 @@ export const CasebookHubView: React.FC<CasebookHubViewProps> = ({
           ) : (
             <ChevronDown className="w-3.5 h-3.5" />
           )}
-          {showOptionalFields ? "Hide additional details" : "Add summary, category, or timeframe"}
+          {showOptionalFields ? "Hide additional details" : "Add summary, category, or incident time"}
         </button>
 
         {showOptionalFields && (
@@ -245,39 +245,21 @@ export const CasebookHubView: React.FC<CasebookHubViewProps> = ({
               </select>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label
-                  htmlFor="intake-win-start"
-                  className="block text-xs font-medium text-[#374151] mb-1.5"
-                >
-                  From
-                </label>
-                <input
-                  id="intake-win-start"
-                  type="text"
-                  value={windowStart}
-                  onChange={(e) => setWindowStart(e.target.value)}
-                  placeholder="2026-12-14 21:00"
-                  className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-[#D4D0C5] focus:outline-none focus:border-[#1E3A5F]"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="intake-win-end"
-                  className="block text-xs font-medium text-[#374151] mb-1.5"
-                >
-                  To
-                </label>
-                <input
-                  id="intake-win-end"
-                  type="text"
-                  value={windowEnd}
-                  onChange={(e) => setWindowEnd(e.target.value)}
-                  placeholder="2026-12-14 23:30"
-                  className="w-full px-2.5 py-2 text-xs font-mono bg-white border border-[#D4D0C5] focus:outline-none focus:border-[#1E3A5F]"
-                />
-              </div>
+            <div>
+              <label
+                htmlFor="intake-win-start"
+                className="block text-xs font-medium text-[#374151] mb-1.5"
+              >
+                Incident Report Time <span className="text-[#7A8291] font-normal">(optional)</span>
+              </label>
+              <input
+                id="intake-win-start"
+                type="text"
+                value={windowStart}
+                onChange={(e) => setWindowStart(e.target.value)}
+                placeholder="e.g., 2026-12-14 21:00"
+                className="w-full px-3 py-2 text-xs font-mono bg-white border border-[#D4D0C5] focus:outline-none focus:border-[#1E3A5F]"
+              />
             </div>
 
             <div className="md:col-span-2">
@@ -365,19 +347,74 @@ export const CasebookHubView: React.FC<CasebookHubViewProps> = ({
           </div>
         </div>
 
-        <div className="shrink-0">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={(e) => {
-              e.stopPropagation();
-              void onOpenCase(item.case_id);
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white cursor-pointer rounded-[2px]"
-          >
-            Open
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+        <div
+          className="shrink-0 flex items-center gap-2"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {confirmRemoveCaseId === item.case_id ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  setBusy(true);
+                  try {
+                    await api.deleteCase(item.case_id);
+                    setConfirmRemoveCaseId(null);
+                    await onRefreshCases();
+                    onNotify(`Case ${item.case_id} removed.`);
+                  } catch (err) {
+                    onError(err instanceof Error ? err.message : "Failed to remove case.");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="px-3 py-2 text-xs font-medium bg-[#991B1B] hover:bg-[#7F1D1D] text-white cursor-pointer rounded-[2px] disabled:opacity-50"
+              >
+                Confirm Remove
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmRemoveCaseId(null);
+                }}
+                className="px-2.5 py-2 text-xs text-[#525B6B] hover:text-[#171A21] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setConfirmRemoveCaseId(item.case_id);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-2 text-xs text-[#525B6B] hover:text-[#991B1B] border border-[#D4D0C5] hover:border-[#991B1B]/40 bg-white cursor-pointer rounded-[2px]"
+                title={`Remove ${item.case_id}`}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Remove
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void onOpenCase(item.case_id);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white cursor-pointer rounded-[2px]"
+              >
+                Open
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
         </div>
       </article>
     );
@@ -392,7 +429,7 @@ export const CasebookHubView: React.FC<CasebookHubViewProps> = ({
               Investigations
             </h1>
             <p className="text-sm text-[#525B6B] max-w-xl leading-relaxed">
-              Open a new case file to organize scene photographs, evidence, floorplans, notes, and
+              Open a new case file to organize scene photographs, evidence, floor plans, notes, and
               timelines in one place.
             </p>
           </section>

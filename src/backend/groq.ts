@@ -11,6 +11,17 @@
  */
 
 import { CONTEXT_CATEGORIES, type ContextCategory, type ExtractedCandidateDraft } from "./analysis.ts";
+import {
+  getPrimaryLlmModelName,
+  isAnyLlmConfigured,
+  routeChatCompletion,
+  routeChatStreamCompletion,
+  routeJsonCompletion,
+  sanitizeLlmError,
+  type LlmChatMessage,
+  type LlmChatResponse,
+  type LlmToolDefinition,
+} from "./llmRouter.ts";
 
 export type AnalysisCategory =
   | "spatial_inconsistency"
@@ -23,15 +34,12 @@ export const ALL_ANALYSIS_CATEGORIES: AnalysisCategory[] = [
   "contextual_contradiction",
 ];
 
-const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
-const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
-
 export function isGroqConfigured(): boolean {
-  return Boolean(process.env.GROQ_API_KEY && process.env.GROQ_API_KEY.trim().length > 0);
+  return isAnyLlmConfigured();
 }
 
 export function getGroqModelName(): string {
-  return (process.env.LLM_MODEL || DEFAULT_GROQ_MODEL).trim();
+  return getPrimaryLlmModelName();
 }
 
 export interface SemanticGateCaseContext {
@@ -248,22 +256,7 @@ export function validateTierBSuggestions(
 }
 
 export function sanitizeGroqError(text: string): string {
-  const key = process.env.GROQ_API_KEY?.trim();
-  if (key && key.length >= 6) {
-    return text.split(key).join("[REDACTED_GROQ_KEY]");
-  }
-  return text;
-}
-
-function parseRetryDelayMs(res: Response, attempt: number): number {
-  const retryAfter = res.headers.get("retry-after");
-  if (retryAfter) {
-    const sec = Number(retryAfter);
-    if (Number.isFinite(sec) && sec > 0) {
-      return Math.min(12_000, Math.round(sec * 1000) + 250);
-    }
-  }
-  return Math.min(10_000, 1500 * Math.pow(2, attempt) + Math.round(Math.random() * 400));
+  return sanitizeLlmError(text);
 }
 
 export async function callGroqJson(params: {
@@ -273,86 +266,19 @@ export async function callGroqJson(params: {
   temperature?: number;
   fetchImpl?: typeof fetch;
 }): Promise<{ parsed: Record<string, unknown>; model: string }> {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error("GROQ_API_KEY is not configured on the server.");
-  }
-  const model = getGroqModelName();
-  const fetcher = params.fetchImpl ?? fetch;
-
-  let lastError: Error | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 50_000);
-    try {
-      const res = await fetcher(GROQ_CHAT_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          temperature: params.temperature ?? 0.1,
-          max_tokens: params.maxTokens ?? 4096,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: params.systemPrompt },
-            { role: "user", content: params.userPrompt },
-          ],
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (res.status === 429 && attempt < 2) {
-        await new Promise((r) => setTimeout(r, parseRetryDelayMs(res, attempt)));
-        continue;
-      }
-      if (!res.ok) {
-        const bodyTxt = sanitizeGroqError(await res.text().catch(() => ""));
-        throw new Error(`Groq HTTP ${res.status}: ${bodyTxt.slice(0, 260)}`);
-      }
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const content = data.choices?.[0]?.message?.content;
-      if (!content) throw new Error("Groq returned empty completion content.");
-      const parsed = JSON.parse(content) as Record<string, unknown>;
-      return { parsed, model };
-    } catch (err) {
-      clearTimeout(timer);
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (attempt < 2 && /abort|429|rate|network|fetch|503|502/i.test(lastError.message)) {
-        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
-        continue;
-      }
-      break;
-    }
-  }
-  throw lastError ?? new Error("Groq API call failed.");
+  const { parsed, model } = await routeJsonCompletion({
+    systemPrompt: params.systemPrompt,
+    userPrompt: params.userPrompt,
+    maxTokens: params.maxTokens,
+    temperature: params.temperature,
+    fetchImpl: params.fetchImpl,
+  });
+  return { parsed, model };
 }
 
-export interface GroqChatMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
-  tool_call_id?: string;
-  name?: string;
-  tool_calls?: Array<{
-    id: string;
-    type: "function";
-    function: { name: string; arguments: string };
-  }>;
-}
-
-export interface GroqToolDefinition {
-  type: "function";
-  function: {
-    name: string;
-    description: string;
-    parameters: Record<string, unknown>;
-  };
-}
+export type GroqChatMessage = LlmChatMessage;
+export type GroqToolDefinition = LlmToolDefinition;
+export type GroqChatResponse = LlmChatResponse;
 
 export async function callGroqChat(params: {
   messages: GroqChatMessage[];
@@ -360,70 +286,32 @@ export async function callGroqChat(params: {
   maxTokens?: number;
   temperature?: number;
   fetchImpl?: typeof fetch;
-}): Promise<{
-  message: GroqChatMessage;
-  model: string;
-  rate_limited?: boolean;
-}> {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error("GROQ_API_KEY is not configured on the server.");
-  }
-  const model = getGroqModelName();
-  const fetcher = params.fetchImpl ?? fetch;
+}): Promise<GroqChatResponse> {
+  return routeChatCompletion({
+    messages: params.messages,
+    tools: params.tools,
+    maxTokens: params.maxTokens,
+    temperature: params.temperature,
+    fetchImpl: params.fetchImpl,
+  });
+}
 
-  let lastError: Error | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 45_000);
-    try {
-      const payload: Record<string, unknown> = {
-        model,
-        temperature: params.temperature ?? 0.2,
-        max_tokens: params.maxTokens ?? 1800,
-        messages: params.messages,
-      };
-      if (params.tools && params.tools.length > 0) {
-        payload.tools = params.tools;
-        payload.tool_choice = "auto";
-      }
-
-      const res = await fetcher(GROQ_CHAT_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (res.status === 429 && attempt < 2) {
-        await new Promise((r) => setTimeout(r, parseRetryDelayMs(res, attempt)));
-        continue;
-      }
-      if (!res.ok) {
-        const bodyTxt = sanitizeGroqError(await res.text().catch(() => ""));
-        throw new Error(`Groq HTTP ${res.status}: ${bodyTxt.slice(0, 260)}`);
-      }
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: GroqChatMessage }>;
-      };
-      const msg = data.choices?.[0]?.message;
-      if (!msg) throw new Error("Groq returned empty assistant message.");
-      return { message: msg, model };
-    } catch (err) {
-      clearTimeout(timer);
-      lastError = err instanceof Error ? err : new Error(String(err));
-      if (attempt < 2 && /abort|429|rate|network|fetch|503|502/i.test(lastError.message)) {
-        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
-        continue;
-      }
-      break;
-    }
-  }
-  throw lastError ?? new Error("Groq chat API call failed.");
+export async function callGroqChatStream(params: {
+  messages: GroqChatMessage[];
+  tools?: GroqToolDefinition[];
+  maxTokens?: number;
+  temperature?: number;
+  fetchImpl?: typeof fetch;
+  onToken?: (delta: string) => void;
+}): Promise<GroqChatResponse> {
+  return routeChatStreamCompletion({
+    messages: params.messages,
+    tools: params.tools,
+    maxTokens: params.maxTokens,
+    temperature: params.temperature,
+    fetchImpl: params.fetchImpl,
+    onToken: params.onToken,
+  });
 }
 
 const CATEGORY_GUIDANCE: Record<AnalysisCategory, string> = {

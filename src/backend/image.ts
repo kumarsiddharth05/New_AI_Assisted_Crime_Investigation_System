@@ -503,18 +503,24 @@ export function renderAnnotatedPlatePng(
 ): Buffer {
   // Always work on a clean copy — never mutate originalRgb
   const copy = new Uint8Array(originalRgb);
+  const maxDim = Math.max(width, height);
+  const baseStroke = Math.max(2, Math.min(3, Math.round(maxDim / 420)));
+
   for (const item of items) {
     if (onlyConfirmed && item.disposition !== "confirmed") continue;
     const color: [number, number, number] =
       item.disposition === "confirmed"
-        ? [30, 58, 95] // Authoritative slate navy
+        ? [14, 165, 233] // High-contrast sky blue for confirmed evidence
         : item.disposition === "unreviewed"
-          ? [180, 110, 20] // Advisory ochre
+          ? [245, 158, 11] // Clear vivid amber for pending items
           : [130, 136, 145]; // Dismissed slate gray
     const [x1, y1, x2, y2] = item.bbox_xyxy;
-    // Subtle translucent mask tint
+    const bw = Math.max(1, x2 - x1);
+    const bh = Math.max(1, y2 - y1);
+
+    // Translucent mask tint for quick visual separation
     if (item.mask && item.mask.length === width * height) {
-      const alpha = item.disposition === "confirmed" ? 0.22 : 0.16;
+      const alpha = item.disposition === "confirmed" ? 0.2 : 0.14;
       for (let y = Math.max(0, y1); y <= Math.min(height - 1, y2); y++) {
         for (let x = Math.max(0, x1); x <= Math.min(width - 1, x2); x++) {
           if (item.mask[y * width + x]) {
@@ -526,11 +532,27 @@ export function renderAnnotatedPlatePng(
         }
       }
     }
-    strokeRectRgb(copy, width, height, x1 - 2, y1 - 2, x2 + 2, y2 + 2, [255, 255, 255], 1);
-    strokeRectRgb(copy, width, height, x1, y1, x2, y2, color, 2);
-    // Clean circular anchor reticle
-    drawCircleRgb(copy, width, height, item.anchor_uv[0], item.anchor_uv[1], 5, [255, 255, 255], true);
-    drawCircleRgb(copy, width, height, item.anchor_uv[0], item.anchor_uv[1], 3.2, color, true);
+
+    // Refined box thickness matching Floor Plan source photo; keep tiny item boxes extra lean
+    const strokeT = Math.min(bw, bh) < 42 ? 2 : baseStroke;
+    const halo = 1;
+    strokeRectRgb(
+      copy,
+      width,
+      height,
+      x1 - halo,
+      y1 - halo,
+      x2 + halo,
+      y2 + halo,
+      [255, 255, 255],
+      strokeT + halo * 2
+    );
+    strokeRectRgb(copy, width, height, x1, y1, x2, y2, color, strokeT);
+
+    // Small, clean anchor dot with 1px white outline so small objects remain unobstructed
+    const anchorR = Math.min(bw, bh) < 42 ? 2.5 : 3.5;
+    drawCircleRgb(copy, width, height, item.anchor_uv[0], item.anchor_uv[1], anchorR + 1.2, [255, 255, 255], true);
+    drawCircleRgb(copy, width, height, item.anchor_uv[0], item.anchor_uv[1], anchorR, color, true);
   }
   return encodePngRgb(copy, width, height);
 }

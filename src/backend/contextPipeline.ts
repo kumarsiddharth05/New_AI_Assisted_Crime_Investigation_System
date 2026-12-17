@@ -920,12 +920,85 @@ function inferCanonicalAttribution(
   return noteAuthor;
 }
 
+const PERSON_RANK_PREFIX_RE =
+  /^(?:det\.?|detective|sgt\.?|sergeant|lt\.?|lieutenant|capt\.?|captain|cpl\.?|corporal|insp\.?|inspector|inv\.?|investigator|ofc\.?|officer|lead)\s+/i;
+
+function normalizePersonIdentity(value: string): string {
+  let cleaned = value.trim().toLowerCase().replace(/\s+/g, " ");
+  for (let i = 0; i < 3; i += 1) {
+    cleaned = cleaned.replace(PERSON_RANK_PREFIX_RE, "").trim();
+  }
+  return cleaned;
+}
+
+export function isInvestigatorOrAuthor(
+  candidateName: string,
+  aliases: string[],
+  role: string,
+  author: string,
+  investigator?: string
+): boolean {
+  const genericTitles = new Set([
+    "lead investigator",
+    "investigator",
+    "reporting officer",
+    "lead detective",
+    "case investigator",
+    "primary investigator",
+  ]);
+
+  const refTargets = [author, investigator ?? ""]
+    .map((v) => v.trim())
+    .filter(Boolean);
+  const normTargets = new Set<string>();
+  const surnameTargets = new Set<string>();
+  for (const t of refTargets) {
+    const rawLow = t.toLowerCase().replace(/\s+/g, " ");
+    const norm = normalizePersonIdentity(t);
+    if (rawLow) normTargets.add(rawLow);
+    if (norm && !genericTitles.has(norm)) {
+      normTargets.add(norm);
+      const parts = norm.split(" ").filter(Boolean);
+      const last = parts[parts.length - 1];
+      if (last && last.length >= 3) {
+        surnameTargets.add(last);
+      }
+    }
+  }
+
+  const candidates = [candidateName, ...aliases].map((v) => v.trim()).filter(Boolean);
+  for (const c of candidates) {
+    const rawLow = c.toLowerCase().replace(/\s+/g, " ");
+    const norm = normalizePersonIdentity(c);
+    if (genericTitles.has(rawLow) || genericTitles.has(norm)) {
+      return true;
+    }
+    if (normTargets.has(rawLow) || (norm && normTargets.has(norm))) {
+      return true;
+    }
+    // Match initial+surname or title+surname (e.g. "Det. Mercer" vs "Det. K. Mercer" or "K. Mercer")
+    const parts = norm.split(" ").filter(Boolean);
+    const last = parts[parts.length - 1];
+    const hasRankOrSingleWord = PERSON_RANK_PREFIX_RE.test(c) || parts.length === 1 || (parts.length === 2 && parts[0].replace(/\./g, "").length <= 2);
+    if (hasRankOrSingleWord && last && surnameTargets.has(last)) {
+      return true;
+    }
+  }
+
+  const roleLow = role.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if ((roleLow === "lead_investigator" || roleLow === "investigator" || roleLow === "reporting_officer") && candidates.length === 0) {
+    return true;
+  }
+  return false;
+}
+
 export function refineExtractedDocument(params: {
   rawEntities: unknown[];
   rawRecords: unknown[];
   noteText: string;
   noteType: string;
   author: string;
+  investigator?: string;
   inventory: DocumentNlpInventory;
 }): {
   entities: ExtractedPersonEntity[];
@@ -933,7 +1006,7 @@ export function refineExtractedDocument(params: {
   duplicates_removed: number;
   ungrounded_flagged: number;
 } {
-  const { rawEntities, rawRecords, noteText, noteType, author, inventory } = params;
+  const { rawEntities, rawRecords, noteText, noteType, author, investigator, inventory } = params;
 
   // 1. Normalize & deduplicate people/entities
   const entityMap = new Map<string, ExtractedPersonEntity>();
@@ -980,6 +1053,13 @@ export function refineExtractedDocument(params: {
         parent.attributes = Array.from(new Set([...parent.attributes, ...child.attributes]));
         entityMap.delete(key);
       }
+    }
+  }
+
+  // Exclude the case investigator / note author from "People Involved"
+  for (const [key, ent] of Array.from(entityMap.entries())) {
+    if (isInvestigatorOrAuthor(ent.canonical_name, ent.aliases, ent.role, author, investigator)) {
+      entityMap.delete(key);
     }
   }
 
@@ -1271,21 +1351,24 @@ export function verifyExtractionCoverage(
 export function extractDocumentDeterministic(
   noteText: string,
   noteType: string,
-  author: string
+  author: string,
+  investigator?: string
 ): { entities: ExtractedPersonEntity[]; records: ExtractedContextItem[]; inventory: DocumentNlpInventory } {
   const inventory = analyzeNoteDocument(noteText);
 
-  const rawEntities: ExtractedPersonEntity[] = inventory.people_mentions.map((p) => ({
-    canonical_name: p.canonical_name,
-    aliases: p.surface_forms.filter((f) => f !== p.canonical_name),
-    role: /\b(Det|Sgt|Lt|Ofc|Officer|Detective)\b/i.test(p.surface_forms.join(" "))
-      ? "officer"
-      : /\bDr\b/i.test(p.surface_forms.join(" "))
-        ? "medical"
-        : "involved_individual",
-    attributes: [],
-    source_excerpt: p.surface_forms[0] ?? p.canonical_name,
-  }));
+  const rawEntities: ExtractedPersonEntity[] = inventory.people_mentions
+    .map((p) => ({
+      canonical_name: p.canonical_name,
+      aliases: p.surface_forms.filter((f) => f !== p.canonical_name),
+      role: /\b(Det|Sgt|Lt|Ofc|Officer|Detective)\b/i.test(p.surface_forms.join(" "))
+        ? "officer"
+        : /\bDr\b/i.test(p.surface_forms.join(" "))
+          ? "medical"
+          : "involved_individual",
+      attributes: [],
+      source_excerpt: p.surface_forms[0] ?? p.canonical_name,
+    }))
+    .filter((ent) => !isInvestigatorOrAuthor(ent.canonical_name, ent.aliases, ent.role, author, investigator));
 
   // Group sentences cleanly by paragraph/bullet so we don't over-fragment while keeping every timed event distinct!
   const rawRecords: Array<Record<string, unknown>> = [];
@@ -1346,6 +1429,7 @@ export function extractDocumentDeterministic(
     noteText,
     noteType,
     author,
+    investigator,
     inventory,
   });
 
@@ -1367,6 +1451,7 @@ export async function runCoordinatedNoteExtraction(params: {
   noteText: string;
   noteType: string;
   author: string;
+  investigator?: string;
   useGroq?: boolean;
   fetchImpl?: typeof fetch;
 }): Promise<CoordinatedExtractionResult> {
@@ -1418,6 +1503,7 @@ export async function runCoordinatedNoteExtraction(params: {
       noteText: params.noteText,
       noteType: params.noteType,
       author: params.author,
+      investigator: params.investigator,
       inventory,
     });
     entities = refined.entities;
@@ -1425,7 +1511,7 @@ export async function runCoordinatedNoteExtraction(params: {
     duplicatesRemoved = refined.duplicates_removed;
     ungroundedFlagged = refined.ungrounded_flagged;
   } else {
-    const det = extractDocumentDeterministic(params.noteText, params.noteType, params.author);
+    const det = extractDocumentDeterministic(params.noteText, params.noteType, params.author, params.investigator);
     entities = det.entities;
     records = det.records;
   }
@@ -1484,6 +1570,7 @@ export async function runCoordinatedNoteExtraction(params: {
             noteText: params.noteText,
             noteType: params.noteType,
             author: params.author,
+            investigator: params.investigator,
             inventory,
           });
           entities = merged.entities;
@@ -1527,6 +1614,7 @@ export async function runCoordinatedNoteExtraction(params: {
         noteText: params.noteText,
         noteType: params.noteType,
         author: params.author,
+        investigator: params.investigator,
         inventory,
       });
       entities = merged.entities;
@@ -1538,13 +1626,15 @@ export async function runCoordinatedNoteExtraction(params: {
 
   // Ensure NLP-identified people appear even if LLM missed an entity stub
   if (entities.length === 0 && inventory.people_mentions.length > 0) {
-    entities = inventory.people_mentions.map((p) => ({
-      canonical_name: p.canonical_name,
-      aliases: p.surface_forms.filter((f) => f !== p.canonical_name),
-      role: "involved_individual",
-      attributes: [],
-      source_excerpt: p.surface_forms[0] ?? p.canonical_name,
-    }));
+    entities = inventory.people_mentions
+      .map((p) => ({
+        canonical_name: p.canonical_name,
+        aliases: p.surface_forms.filter((f) => f !== p.canonical_name),
+        role: "involved_individual",
+        attributes: [],
+        source_excerpt: p.surface_forms[0] ?? p.canonical_name,
+      }))
+      .filter((ent) => !isInvestigatorOrAuthor(ent.canonical_name, ent.aliases, ent.role, params.author, params.investigator));
   }
 
   return {

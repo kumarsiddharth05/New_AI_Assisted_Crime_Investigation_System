@@ -21,8 +21,8 @@ function formatAuditAction(raw: string): string {
     auto_extracted: "extracted from note",
     promoted_to_evidence: "added to evidence",
     manual_box_created: "marked item on photo",
-    auto_spatial_generated: "generated floorplan",
-    homography_calibrated: "updated floorplan scale",
+    auto_spatial_generated: "generated floor plan",
+    homography_calibrated: "updated floor plan scale",
   };
   return map[raw] ?? raw.replace(/_/g, " ");
 }
@@ -208,7 +208,7 @@ export const IntegrityModal: React.FC<IntegrityModalProps> = ({ open, workspace,
             <div className="py-2.5 flex justify-between gap-4">
               <dt className="text-[#525B6B]">Files Checked</dt>
               <dd className="text-[#171A21] tabular-nums">
-                {ig.photos_checked} photo(s) · {ig.spatial_assets_checked} floorplan(s) ·{" "}
+                {ig.photos_checked} photo(s) · {ig.spatial_assets_checked} floor plan(s) ·{" "}
                 {ig.reports_checked} report(s)
               </dd>
             </div>

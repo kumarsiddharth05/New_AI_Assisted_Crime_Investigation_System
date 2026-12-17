@@ -369,3 +369,195 @@ test("Three architectural pillars: idempotent auto-extraction, one-click auto 2D
   }
 });
 
+test("Delete photo/evidence/case cleanup, mandatory floorplan dims, per-photo maps, and >100 chat persistence", async () => {
+  const { dir, dbPath, assetsDir, store } = makeTempStore(false);
+  try {
+    const keepCase = store.createCase({ title: "Case To Keep", investigator: "Det. Keep" });
+    const created = store.createCase({ title: "Temp Workflow Case", investigator: "Det. K. Mercer" });
+    const caseId = created.case_id;
+
+    const demoScene = buildSyntheticDemoScene();
+    const photo1 = store.uploadPhoto(caseId, {
+      filename: "room_a.png",
+      data_base64: demoScene.pngBytes.toString("base64"),
+      room: "Room A",
+      actor: "Det. K. Mercer",
+    });
+    const photo2 = store.uploadPhoto(caseId, {
+      filename: "room_b.png",
+      data_base64: demoScene.pngBytes.toString("base64"),
+      room: "Room B",
+      actor: "Det. K. Mercer",
+    });
+
+    // 6 confirmed floor detections + 1 unreviewed detection on photo1
+    for (let i = 0; i < 6; i++) {
+      const det = store.createManualDetection(caseId, photo1.photo_id, {
+        label: `Floor Item ${i + 1}`,
+        bbox_xyxy: [140 + i * 55, 340, 175 + i * 55, 380],
+        auto_confirm: true,
+        actor: "Det. K. Mercer",
+      });
+      store.promoteDetectionToEvidence(caseId, det.ref, { label: `Floor Item ${i + 1}` });
+    }
+    store.createManualDetection(caseId, photo1.photo_id, {
+      label: "Unreviewed Chair",
+      bbox_xyxy: [50, 300, 110, 380],
+      auto_confirm: false,
+      actor: "Det. K. Mercer",
+    });
+
+    // 2 confirmed floor detections on photo2
+    const p2d1 = store.createManualDetection(caseId, photo2.photo_id, {
+      label: "Badge",
+      bbox_xyxy: [180, 350, 230, 390],
+      auto_confirm: true,
+      actor: "Det. K. Mercer",
+    });
+    const p2d2 = store.createManualDetection(caseId, photo2.photo_id, {
+      label: "Keyring",
+      bbox_xyxy: [340, 350, 390, 390],
+      auto_confirm: true,
+      actor: "Det. K. Mercer",
+    });
+    store.promoteDetectionToEvidence(caseId, p2d1.ref, { label: "Badge" });
+    store.promoteDetectionToEvidence(caseId, p2d2.ref, { label: "Keyring" });
+
+    // require_dimensions: true rejects missing dimensions
+    await assert.rejects(
+      () =>
+        store.generateAutoSpatialMapAsync(caseId, photo1.photo_id, {
+          require_dimensions: true,
+          use_sam3_surfaces: false,
+        }),
+      /width and length/i
+    );
+
+    // Generate map for photo1: only the 6 confirmed items (not unreviewed) & pairwise distances for all 6 (15 pairs)
+    const map1 = await store.generateAutoSpatialMapAsync(caseId, photo1.photo_id, {
+      known_width_m: 6.0,
+      known_length_m: 5.0,
+      require_dimensions: true,
+      use_sam3_surfaces: false,
+    });
+    assert.equal(map1.mapped_exhibits.length, 6);
+    assert.equal(map1.auto_measurements.length, 15, "Should generate pairwise distances for >5 floor exhibits");
+
+    // Generate independent map for photo2
+    const map2 = await store.generateAutoSpatialMapAsync(caseId, photo2.photo_id, {
+      known_width_m: 4.0,
+      known_length_m: 3.5,
+      require_dimensions: true,
+      use_sam3_surfaces: false,
+    });
+    assert.notEqual(map1.plane_id, map2.plane_id);
+    assert.equal(map2.mapped_exhibits.length, 2);
+
+    // Delete one confirmed evidence item and verify position/detection unlink cleanup
+    const beforeEvCount = store.getFullCasePayload(caseId).evidence.length;
+    const ev1 = store.getFullCasePayload(caseId).evidence[0];
+    store.deleteEvidence(caseId, ev1.ref);
+    const afterEvWs = store.getFullCasePayload(caseId);
+    assert.equal(afterEvWs.evidence.length, beforeEvCount - 1);
+    assert.equal(afterEvWs.evidence.some((e) => e.ref === ev1.ref), false);
+    assert.equal(afterEvWs.integrity.ok, true);
+
+    // Delete photo2 and verify photo2 + its plane + photo2-only evidence are removed cleanly
+    store.deletePhoto(caseId, photo2.photo_id);
+    const afterPhotoWs = store.getFullCasePayload(caseId);
+    assert.equal(afterPhotoWs.photos.length, 1);
+    assert.equal(afterPhotoWs.planes.some((p) => p.plane.plane_id === map2.plane_id), false);
+    assert.equal(afterPhotoWs.evidence.some((e) => e.label === "Badge"), false);
+    assert.equal(afterPhotoWs.integrity.ok, true);
+
+    // Persist >100 assistant messages and verify no 100-message truncation
+    for (let i = 0; i < 105; i++) {
+      store.db.saveAgentMessage({
+        message_id: `msg-bulk-${i}`,
+        case_id: caseId,
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `Turn ${i}`,
+        cited_refs: [],
+        tool_traces: [],
+        model: null,
+        created_at: new Date(Date.now() + i * 1000).toISOString(),
+      });
+    }
+    // Multi-case entities: both keepCase and caseId can store ENT001 without SQLite primary key collision
+    const nKeep = store.createNote(keepCase.case_id, {
+      text: "Witness Maria Lopez arrived at 20:15.",
+      note_type: "witness_statement",
+      author: "Det. Alpha",
+    });
+    await store.extractCandidatesForNoteAsync(keepCase.case_id, nKeep.ref, { use_groq: false });
+    const nTemp = store.createNote(caseId, {
+      text: "Witness Elena Bruness arrived at 20:55.",
+      note_type: "witness_statement",
+      author: "Det. Alpha",
+    });
+    await store.extractCandidatesForNoteAsync(caseId, nTemp.ref, { use_groq: false });
+
+    const reopened = new WorkspaceStore({ dbPath, assetsDir, seedIfEmpty: false });
+    assert.equal(reopened.getAgentMessages(caseId).length, 105);
+    assert.ok(reopened.getFullCasePayload(keepCase.case_id).entities.length >= 1);
+    assert.ok(reopened.getFullCasePayload(caseId).entities.length >= 1);
+
+    // Delete temp case and confirm kept case remains intact
+    reopened.deleteCase(caseId);
+    assert.equal(reopened.cases.has(caseId), false);
+    assert.equal(reopened.cases.has(keepCase.case_id), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Mandatory key fact verification counts, verifyAllContextEntries, and single Incident Report Time persist properly", async () => {
+  const { dir, dbPath, assetsDir, store } = makeTempStore(false);
+  try {
+    const created = store.createCase({
+      title: "Incident Time & Verification Test",
+      location: "North Bay Office",
+      investigator: "Det. K. Mercer",
+      incident_window_start: "2026-12-16T21:15",
+      incident_window_end: null,
+    });
+    const caseId = created.case_id;
+    assert.equal(created.incident_window_start, "2026-12-16T21:15");
+    assert.equal(created.incident_window_end, null);
+
+    const note = store.createNote(caseId, {
+      text: "At 21:20 witness Sarah Chen stated she heard shattering glass from the corridor.",
+      note_type: "witness_statement",
+      author: "Det. K. Mercer",
+    });
+    await store.extractCandidatesForNoteAsync(caseId, note.ref, { use_groq: false });
+
+    const beforeSummary = store.listCaseSummaries().find((s) => s.case_id === caseId);
+    assert.ok(beforeSummary && (beforeSummary.unverified_context_count ?? 0) >= 1);
+
+    const verified = store.verifyAllContextEntries(caseId, "Det. K. Mercer");
+    assert.ok(verified.verified_count >= 1);
+
+    const afterSummary = store.listCaseSummaries().find((s) => s.case_id === caseId);
+    assert.equal(afterSummary?.unverified_context_count, 0);
+
+    const report = await store.generateReport(caseId, {
+      title: "Verification Dossier",
+    });
+    const rev = store.findReportRevision(caseId, report.revision.report_revision_id);
+    assert.equal(rev.pdfBytes.subarray(0, 5).toString("ascii"), "%PDF-");
+
+    // Re-open store to verify single Incident Report Time & verified status survive restart
+    const reopened = new WorkspaceStore({ dbPath, assetsDir, seedIfEmpty: false });
+    const persistedCase = reopened.requireCase(caseId);
+    assert.equal(persistedCase.incident_window_start, "2026-12-16T21:15");
+    assert.equal(persistedCase.incident_window_end, null);
+    const persistedSummary = reopened.listCaseSummaries().find((s) => s.case_id === caseId);
+    assert.equal(persistedSummary?.unverified_context_count, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+

@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { getGroqModelName, isGroqConfigured } from "./src/backend/groq.ts";
+import { getConfiguredProviders, isAnyLlmConfigured } from "./src/backend/llmRouter.ts";
 import { buildSyntheticDemoScene, encodeMaskRgbaPng, rectifyPlanarImage } from "./src/backend/image.ts";
 import {
   CORNER_LABELS,
@@ -55,6 +56,8 @@ app.get("/api/health", (_req, res) => {
     mode: "investigator_app_m8",
     storage: "node:sqlite",
     migrations: store.db.listMigrations().length,
+    llm_configured: isAnyLlmConfigured(),
+    configured_providers: getConfiguredProviders(),
     groq_configured: isGroqConfigured(),
     groq_model: getGroqModelName(),
     roboflow_configured: isRoboflowConfigured(),
@@ -142,6 +145,15 @@ app.patch(
   })
 );
 
+app.delete(
+  "/api/cases/:caseId",
+  wrapAsync((req, res) => {
+    const caseId = validateSafeId(req.params.caseId, "case_id");
+    store.deleteCase(caseId);
+    res.json({ ok: true, deleted_case_id: caseId });
+  })
+);
+
 app.get(
   "/api/cases/:caseId/export/case-context.json",
   wrapAsync((req, res) => {
@@ -211,6 +223,15 @@ app.post(
         integrity_ok: photo.integrity_ok,
       },
     });
+  })
+);
+
+app.delete(
+  "/api/cases/:caseId/photos/:photoId",
+  wrapAsync((req, res) => {
+    const caseId = validateSafeId(req.params.caseId, "case_id");
+    const photoId = validateSafeId(req.params.photoId, "photo_id");
+    res.json(store.deletePhoto(caseId, photoId));
   })
 );
 
@@ -375,6 +396,15 @@ app.patch(
   })
 );
 
+app.delete(
+  "/api/cases/:caseId/evidence/:evRef",
+  wrapAsync((req, res) => {
+    const caseId = validateSafeId(req.params.caseId, "case_id");
+    const evRef = validateSafeId(req.params.evRef, "evidence_ref");
+    res.json(store.deleteEvidence(caseId, evRef));
+  })
+);
+
 // ---------------------------------------------------------------------------
 // Module 5 & 4: Notes, Context Extraction Review & Timeline
 // ---------------------------------------------------------------------------
@@ -452,6 +482,15 @@ app.patch(
 );
 
 app.post(
+  "/api/cases/:caseId/context/verify-all",
+  wrapAsync((req, res) => {
+    const caseId = validateSafeId(req.params.caseId, "case_id");
+    const out = store.verifyAllContextEntries(caseId, req.body?.actor);
+    res.json(out);
+  })
+);
+
+app.post(
   "/api/cases/:caseId/timeline/regenerate",
   wrapAsync((req, res) => {
     const caseId = validateSafeId(req.params.caseId, "case_id");
@@ -510,6 +549,59 @@ app.post(
     res.status(201).json(out);
   })
 );
+
+app.post("/api/cases/:caseId/agent/messages/stream", async (req, res) => {
+  let clientDisconnected = false;
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      clientDisconnected = true;
+    }
+  });
+
+  const emitSse = (event: string, data: unknown) => {
+    if (clientDisconnected || res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  try {
+    const caseId = validateSafeId(req.params.caseId, "case_id");
+    const body = req.body ?? {};
+    const message = String(body.message ?? "").trim();
+    if (!message) {
+      res.status(400).json({ error: "Please enter a question for the investigative assistant." });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const out = await store.sendAgentMessageAsync(caseId, message, {
+      use_llm: body.use_llm !== false,
+      callbacks: {
+        onStatus: (stage, label) => emitSse("status", { stage, label }),
+        onToken: (delta) => emitSse("token", { delta }),
+      },
+    });
+
+    emitSse("done", out);
+    if (!res.writableEnded) res.end();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!res.headersSent) {
+      const status =
+        typeof (err as { status?: number })?.status === "number"
+          ? (err as { status: number }).status
+          : 500;
+      res.status(status).json({ error: msg });
+      return;
+    }
+    emitSse("error", { error: msg });
+    if (!res.writableEnded) res.end();
+  }
+});
 
 app.delete(
   "/api/cases/:caseId/agent/messages",
@@ -579,6 +671,7 @@ app.post(
         body.known_length_m !== undefined && body.known_length_m !== null && body.known_length_m !== ""
           ? Number(body.known_length_m)
           : null,
+      require_dimensions: Boolean(body.require_dimensions),
       use_sam3_surfaces: body.use_sam3_surfaces !== false,
       actor: body.actor,
     });

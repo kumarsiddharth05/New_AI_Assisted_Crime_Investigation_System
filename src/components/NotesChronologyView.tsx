@@ -17,6 +17,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Users,
   X,
 } from "lucide-react";
@@ -57,6 +58,40 @@ type ContextFilter =
   | "temporal_information"
   | "evidence_access";
 
+type NoteTabType = "observation" | "witness_statement" | "general";
+
+const NOTE_TYPE_TABS: Array<{ value: NoteTabType; label: string; placeholder: string }> = [
+  {
+    value: "observation",
+    label: "Scene Observation",
+    placeholder: "Record scene observations, room conditions, and physical layout...",
+  },
+  {
+    value: "witness_statement",
+    label: "Witness Statement",
+    placeholder: "Record witness accounts, quotes, and reported times...",
+  },
+  {
+    value: "general",
+    label: "General Note",
+    placeholder: "Record dispatch context, follow-ups, or general notes...",
+  },
+];
+
+function isCaseInvestigatorName(name: string, investigator: string): boolean {
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/^(det\.?|detective|sgt\.?|sergeant|lt\.?|lieutenant|capt\.?|captain|ofc\.?|officer|insp\.?|inspector|investigator|dr\.?)\s+/i, "")
+      .replace(/[^a-z\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const a = norm(name);
+  const b = norm(investigator);
+  if (!a || !b) return false;
+  return a === b;
+}
+
 export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   workspace,
   actionCue,
@@ -72,9 +107,13 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
 
   // New note form — open automatically when case has 0 notes
   const [showNewNote, setShowNewNote] = useState(workspace.notes.length === 0);
-  const [newNoteType, setNewNoteType] = useState("observation");
+  const [activeNoteTab, setActiveNoteTab] = useState<NoteTabType>("observation");
   const [newNoteAuthor, setNewNoteAuthor] = useState(workspace.case.investigator);
-  const [newNoteText, setNewNoteText] = useState("");
+  const [noteDrafts, setNoteDrafts] = useState<Record<NoteTabType, string>>({
+    observation: "",
+    witness_statement: "",
+    general: "",
+  });
 
   // Edit note state
   const [editingNoteRef, setEditingNoteRef] = useState<string | null>(null);
@@ -135,6 +174,16 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
     [workspace.confirmed_context]
   );
 
+  const unverifiedContextCount = useMemo(
+    () =>
+      activeContext.filter(
+        (c) =>
+          c.verification_status !== "investigator_reviewed" &&
+          c.verification_status !== "corroborated"
+      ).length,
+    [activeContext]
+  );
+
   const filteredContext = useMemo(() => {
     if (contextFilter === "all") return activeContext;
     if (contextFilter === "evidence_access") {
@@ -150,21 +199,43 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
     return activeContext.filter((c) => c.category === contextFilter);
   }, [activeContext, contextFilter]);
 
-  const entities = workspace.entities ?? [];
+  const entities = useMemo(
+    () =>
+      (workspace.entities ?? []).filter(
+        (ent) => !isCaseInvestigatorName(ent.canonical_name, workspace.case.investigator)
+      ),
+    [workspace.entities, workspace.case.investigator]
+  );
+
+  const orderedNotes = useMemo(() => [...workspace.notes].reverse(), [workspace.notes]);
+  const hasAnyNoteDraft = NOTE_TYPE_TABS.some((t) => noteDrafts[t.value].trim().length > 0);
+  const activeTabMeta = NOTE_TYPE_TABS.find((t) => t.value === activeNoteTab) ?? NOTE_TYPE_TABS[0];
 
   // Save note AND automatically extract people, key facts, and timeline in one step
   const handleCreateNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newNoteText.trim()) return;
+    const filledTabs = NOTE_TYPE_TABS.filter((t) => noteDrafts[t.value].trim().length > 0);
+    if (filledTabs.length === 0) return;
+
+    const combinedText =
+      filledTabs.length === 1
+        ? noteDrafts[filledTabs[0].value].trim()
+        : filledTabs
+            .map((t) => `## ${t.label}\n${noteDrafts[t.value].trim()}`)
+            .join("\n\n");
+    const submitType: NoteTabType = noteDrafts[activeNoteTab].trim()
+      ? activeNoteTab
+      : filledTabs[0].value;
+
     setBusy(true);
-    setBusyLabel("Saving & analyzing note…");
+    setBusyLabel("Saving & verifying case notes…");
     try {
       const created = (await api.createNote(workspace.case.case_id, {
-        text: newNoteText.trim(),
-        note_type: newNoteType,
+        text: combinedText,
+        note_type: submitType,
         author: newNoteAuthor.trim() || workspace.case.investigator,
       })) as { note?: { ref?: string } };
-      setNewNoteText("");
+      setNoteDrafts({ observation: "", witness_statement: "", general: "" });
       setShowNewNote(false);
 
       const noteRef = created?.note?.ref;
@@ -201,7 +272,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
   const handleSaveNoteEdit = async (noteRef: string) => {
     if (!editNoteText.trim()) return;
     setBusy(true);
-    setBusyLabel("Updating note & timeline…");
+    setBusyLabel("Updating & verifying case notes…");
     try {
       await api.editNote(workspace.case.case_id, noteRef, {
         text: editNoteText.trim(),
@@ -228,6 +299,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
 
   const handleReanalyzeNote = async (noteRef: string) => {
     setBusy(true);
+    setBusyLabel(`Verifying & analyzing ${noteRef}…`);
     setExtractingRef(noteRef);
     try {
       const res = await api.extractFromNote(workspace.case.case_id, noteRef, {
@@ -244,6 +316,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
       onError((err as Error).message);
     } finally {
       setBusy(false);
+      setBusyLabel(null);
       setExtractingRef(null);
     }
   };
@@ -255,6 +328,19 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
         verification_status: "investigator_reviewed",
       });
       await onRefresh();
+    } catch (err) {
+      onError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyAllContext = async () => {
+    setBusy(true);
+    try {
+      const res = await api.verifyAllContext(workspace.case.case_id);
+      await onRefresh();
+      onNotify(`Verified ${res.verified_count} key fact${res.verified_count === 1 ? "" : "s"}.`);
     } catch (err) {
       onError((err as Error).message);
     } finally {
@@ -354,34 +440,6 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
     }
   };
 
-  // Horizontal SVG Timeline Axis
-  const timedEvents = useMemo(
-    () => workspace.timeline.filter((t) => t.start_minutes !== null),
-    [workspace.timeline]
-  );
-
-  const axisRange = useMemo(() => {
-    if (timedEvents.length === 0) return { min: 1200, max: 1440 };
-    const mins = timedEvents.map((e) => e.start_minutes!);
-    const maxs = timedEvents.map((e) => e.end_minutes ?? e.start_minutes!);
-    const lo = Math.min(...mins);
-    const hi = Math.max(...maxs);
-    const pad = Math.max(15, Math.round((hi - lo) * 0.1));
-    return { min: Math.max(0, lo - pad), max: hi + pad };
-  }, [timedEvents]);
-
-  const toAxisX = (minute: number) => {
-    const span = Math.max(1, axisRange.max - axisRange.min);
-    return 58 + ((minute - axisRange.min) / span) * 764;
-  };
-
-  const fmtMin = (m: number) => {
-    const wrapped = ((m % 1440) + 1440) % 1440;
-    const hh = String(Math.floor(wrapped / 60)).padStart(2, "0");
-    const mm = String(wrapped % 60).padStart(2, "0");
-    return `${hh}:${mm}`;
-  };
-
   const renderFieldNotesSection = () => (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -412,21 +470,41 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
               </button>
             )}
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-[#525B6B] mb-1">Type</label>
-              <select
-                value={newNoteType}
-                onChange={(e) => setNewNoteType(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#D4D0C5] rounded-[2px]"
-              >
-                <option value="observation">Scene Observation</option>
-                <option value="witness_statement">Witness Statement</option>
-                <option value="scene_log">Scene Log</option>
-                <option value="general">General Note</option>
-              </select>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="space-y-1">
+              <span className="block text-xs text-[#525B6B]">Note Type</span>
+              <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Note type">
+                {NOTE_TYPE_TABS.map((tab) => {
+                  const isActive = activeNoteTab === tab.value;
+                  const hasContent = noteDrafts[tab.value].trim().length > 0;
+                  return (
+                    <button
+                      key={tab.value}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setActiveNoteTab(tab.value)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border rounded-[2px] transition-colors cursor-pointer ${
+                        isActive
+                          ? "bg-[#1E3A5F] text-white border-[#1E3A5F] font-medium"
+                          : "bg-[#FAF9F6] text-[#374151] border-[#D4D0C5] hover:border-[#1E3A5F]"
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      {hasContent && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            isActive ? "bg-white" : "bg-[#1E3A5F]"
+                          }`}
+                          title="Has draft content"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div>
+            <div className="w-full sm:w-56">
               <label className="block text-xs text-[#525B6B] mb-1">Author</label>
               <input
                 value={newNoteAuthor}
@@ -437,20 +515,24 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
             </div>
           </div>
           <textarea
-            value={newNoteText}
-            onChange={(e) => setNewNoteText(e.target.value)}
+            value={noteDrafts[activeNoteTab]}
+            onChange={(e) =>
+              setNoteDrafts((prev) => ({
+                ...prev,
+                [activeNoteTab]: e.target.value,
+              }))
+            }
             rows={5}
-            required
-            placeholder="Write or paste scene observations, witness accounts, times, and open questions..."
+            placeholder={activeTabMeta.placeholder}
             className="w-full px-3 py-2 text-[13px] border border-[#D4D0C5] rounded-[2px] leading-relaxed focus:outline-none focus:border-[#1E3A5F]"
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-[#525B6B]">
-              Saving automatically pulls out involved people, key facts, and timeline events.
+              Each note type keeps its own draft. Saving automatically updates people, key facts, and the timeline.
             </span>
             <button
               type="submit"
-              disabled={busy}
+              disabled={busy || !hasAnyNoteDraft}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
             >
               {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -460,9 +542,9 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
         </form>
       )}
 
-      {workspace.notes.length > 0 && (
+      {orderedNotes.length > 0 && (
         <div className="grid grid-cols-1 gap-4">
-          {workspace.notes.map((note) => {
+          {orderedNotes.map((note) => {
             const isExtracting = extractingRef === note.ref;
             return (
               <div key={note.ref} className="bg-white border border-[#E2DFD7] p-5 space-y-3">
@@ -494,7 +576,7 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                       ) : (
                         <RefreshCw className="w-3 h-3" />
                       )}
-                      {isExtracting ? "Updating…" : "Re-analyze"}
+                      {isExtracting ? "Verifying…" : "Re-analyze"}
                     </button>
                     <button
                       type="button"
@@ -706,13 +788,37 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
         </button>
       </div>
 
-      {/* When empty, put Field Notes first so the investigator can write right away */}
-      {isEmptyChronology && (
-        <>
-          {renderFlaggedQueue()}
-          {renderFieldNotesSection()}
-        </>
+      {/* Live Case Notes Verification Progress */}
+      {(busyLabel || extractingRef) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bg-white border border-[#1E3A5F] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="w-8 h-8 rounded-[2px] bg-[#1E3A5F]/10 text-[#1E3A5F] flex items-center justify-center shrink-0">
+              <Loader2 className="w-4 h-4 animate-spin" />
+            </div>
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-[#171A21]">
+                {busyLabel ?? "Verifying & Analyzing Case Notes…"}
+              </p>
+              <p className="text-[11px] text-[#525B6B]">
+                Verifying note statements against verbatim source text, identifying people involved,
+                and checking timeline sequences…
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] font-medium text-[#1E3A5F] shrink-0">
+            <span className="inline-block w-2 h-2 rounded-full bg-[#1E3A5F] animate-pulse" />
+            <span>Verification in progress</span>
+          </div>
+        </div>
       )}
+
+      {/* Case Notes Always on Top */}
+      {renderFlaggedQueue()}
+      {renderFieldNotesSection()}
 
       {/* People Involved */}
       {entities.length > 0 && (
@@ -761,16 +867,14 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
         </div>
       )}
 
-      {!isEmptyChronology && renderFlaggedQueue()}
-
-      {/* Visual Timeline Axis */}
-      {timedEvents.length > 0 && (
-        <div className="bg-white border border-[#E2DFD7] p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Single Vertical Chronological Timeline */}
+      {!isEmptyChronology && (
+        <div className="bg-white border border-[#E2DFD7]">
+          <div className="px-5 py-3.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Clock className="w-4 h-4 text-[#1E3A5F]" />
               <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
-                Timeline ({workspace.timeline.length} Events)
+                Chronological Timeline ({workspace.timeline.length})
               </h2>
             </div>
             <div className="flex flex-wrap items-center gap-4 text-[11px] text-[#525B6B]">
@@ -782,212 +886,116 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                 Approximate
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-3.5 h-2.5 hatch-unresolved border border-[#92400E]/50 inline-block" />{" "}
+                <span className="w-2.5 h-3.5 rounded-[1px] bg-[#92400E] inline-block" />{" "}
                 Time window
               </span>
             </div>
           </div>
 
-          <div className="overflow-x-auto">
-            <svg viewBox="0 0 880 226" className="w-full min-w-[680px] h-auto">
-              <defs>
-                <pattern
-                  id="ochreHatch"
-                  width="8"
-                  height="8"
-                  patternTransform="rotate(45 0 0)"
-                  patternUnits="userSpaceOnUse"
-                >
-                  <rect width="8" height="8" fill="#FCF8EE" />
-                  <line
-                    x1="0"
-                    y1="0"
-                    x2="0"
-                    y2="8"
-                    stroke="#92400E"
-                    strokeWidth="1.2"
-                    strokeOpacity="0.35"
-                  />
-                </pattern>
-              </defs>
-
-              <line x1="54" y1="112" x2="826" y2="112" stroke="#171A21" strokeWidth="1.5" />
-
-              {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-                const m = Math.round(axisRange.min + frac * (axisRange.max - axisRange.min));
-                const x = toAxisX(m);
+          {workspace.timeline.length === 0 ? (
+            <div className="p-6 text-xs text-[#525B6B]">No dated events found yet.</div>
+          ) : (
+            <div className="p-5 sm:p-6">
+              {workspace.timeline.map((ev, idx) => {
+                const isLast = idx === workspace.timeline.length - 1;
+                const isApprox = ev.precision === "approximate";
+                const isWindow = ev.is_unresolved_window || ev.precision === "interval";
                 return (
-                  <g key={frac}>
-                    <line x1={x} y1="106" x2={x} y2="118" stroke="#525B6B" strokeWidth="1" />
-                    <text
-                      x={x}
-                      y="132"
-                      textAnchor="middle"
-                      fontSize="9.5"
-                      fontFamily="'IBM Plex Mono', monospace"
-                      fill="#7A8291"
-                    >
-                      {fmtMin(m)}
-                    </text>
-                  </g>
-                );
-              })}
-
-              {timedEvents.map((ev) => {
-                if (ev.end_minutes === null || ev.end_minutes <= ev.start_minutes!) return null;
-                const x1 = toAxisX(ev.start_minutes!);
-                const x2 = toAxisX(ev.end_minutes);
-                return (
-                  <g
-                    key={`win-${ev.ref}`}
-                    onClick={() => onInspectRef(ev.ref)}
-                    className="cursor-pointer"
-                  >
-                    <rect
-                      x={x1}
-                      y="96"
-                      width={Math.max(10, x2 - x1)}
-                      height="16"
-                      fill={ev.is_unresolved_window ? "url(#ochreHatch)" : "#E9EEF5"}
-                      stroke={ev.is_unresolved_window ? "#92400E" : "#1E3A5F"}
-                      strokeWidth="1"
-                    />
-                  </g>
-                );
-              })}
-
-              {(() => {
-                const laneY = [82, 158, 58, 182, 34, 206];
-                const lanesLastRight = laneY.map(() => -Infinity);
-                return timedEvents.map((ev) => {
-                  const x = toAxisX(ev.start_minutes!);
-                  const shortTime =
-                    ev.time_label.match(/\d{1,2}:\d{2}(?:\s*[–-]\s*\d{1,2}:\d{2})?/)?.[0] ??
-                    ev.time_label.slice(0, 14);
-                  const prefix = ev.precision === "approximate" ? "~" : "";
-                  const text = `${ev.ref.replace("timeline.", "")} ${prefix}${shortTime}`;
-                  const estHalfW = Math.max(36, text.length * 3.4);
-                  let laneIdx = 0;
-                  let placed = false;
-                  for (let i = 0; i < lanesLastRight.length; i++) {
-                    if (x - estHalfW > lanesLastRight[i] + 8) {
-                      laneIdx = i;
-                      placed = true;
-                      break;
-                    }
-                  }
-                  if (!placed) {
-                    laneIdx = lanesLastRight.indexOf(Math.min(...lanesLastRight));
-                  }
-                  const labelX = Math.max(
-                    estHalfW + 8,
-                    Math.min(872 - estHalfW, Math.max(x, lanesLastRight[laneIdx] + estHalfW + 8))
-                  );
-                  lanesLastRight[laneIdx] = labelX + estHalfW;
-                  const staggerY = laneY[laneIdx];
-                  const isBelow = staggerY > 112;
-                  const isApprox = ev.precision === "approximate";
-                  return (
-                    <g
-                      key={ev.ref}
-                      onClick={() => onInspectRef(ev.ref)}
-                      className="cursor-pointer"
-                    >
-                      <line
-                        x1={x}
-                        y1="112"
-                        x2={labelX}
-                        y2={isBelow ? staggerY - 10 : staggerY + 4}
-                        stroke={isApprox || ev.is_unresolved_window ? "#92400E" : "#1E3A5F"}
-                        strokeWidth="1"
-                        strokeDasharray={isApprox || ev.is_unresolved_window ? "2 2" : undefined}
-                      />
-                      <circle
-                        cx={x}
-                        cy="112"
-                        r="4.5"
-                        fill={
-                          isApprox ? "#FFFFFF" : ev.is_unresolved_window ? "#92400E" : "#1E3A5F"
-                        }
-                        stroke={isApprox ? "#92400E" : "#FFFFFF"}
-                        strokeWidth={isApprox ? "2" : "1.5"}
-                      />
-                      <text
-                        x={labelX}
-                        y={staggerY}
-                        textAnchor="middle"
-                        fontSize="9.5"
-                        fontWeight="600"
-                        fontFamily="'IBM Plex Mono', monospace"
-                        fill="#171A21"
-                      >
-                        {text}
-                      </text>
-                    </g>
-                  );
-                });
-              })()}
-            </svg>
-          </div>
-        </div>
-      )}
-
-      {/* 2-Column Split: Event Sequence + Key Facts & Statements */}
-      {!isEmptyChronology && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-7 bg-white border border-[#E2DFD7]">
-            <div className="px-5 py-3.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60">
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
-                Chronological Events ({workspace.timeline.length})
-              </h2>
-            </div>
-            <div className="divide-y divide-[#ECE9E2]">
-              {workspace.timeline.length === 0 ? (
-                <div className="p-6 text-xs text-[#525B6B]">No dated events found yet.</div>
-              ) : (
-                workspace.timeline.map((ev) => (
-                  <div
-                    key={ev.ref}
-                    className={`p-4 flex items-start gap-4 ${
-                      ev.is_unresolved_window ? "hatch-unresolved" : "bg-white"
-                    }`}
-                  >
-                    <div className="w-32 shrink-0 space-y-0.5">
+                  <div key={ev.ref} className="flex items-stretch">
+                    {/* Left timestamp column */}
+                    <div className="w-32 sm:w-36 shrink-0 pr-4 pt-0.5 text-right">
                       <div className="font-mono text-xs font-semibold tabular-nums text-[#171A21]">
-                        {ev.precision === "approximate" && !ev.time_label.startsWith("~")
+                        {isApprox && !ev.time_label.startsWith("~")
                           ? `~ ${ev.time_label}`
                           : ev.time_label}
                       </div>
                       <div className="text-[11px] text-[#525B6B]">
-                        {ev.precision === "approximate" ? (
+                        {isApprox ? (
                           <span className="text-[#92400E]">Approximate</span>
-                        ) : ev.precision === "interval" ? (
+                        ) : isWindow ? (
                           <span>Time window</span>
                         ) : (
                           <span>Exact</span>
                         )}
                       </div>
                     </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-[13px] text-[#171A21] leading-relaxed">{ev.description}</p>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[#525B6B]">
-                        {ev.attribution && <span>{ev.attribution}</span>}
-                        {ev.attribution && ev.source_ref && <span>·</span>}
-                        {ev.source_ref && <RefLink refId={ev.source_ref} onInspect={onInspectRef} />}
+
+                    {/* Vertical timeline spine & marker */}
+                    <div className="relative w-6 shrink-0 flex flex-col items-center">
+                      <div
+                        className={`w-px h-1.5 ${idx === 0 ? "bg-transparent" : "bg-[#D4D0C5]"}`}
+                      />
+                      {isWindow ? (
+                        <span className="w-2.5 h-3.5 rounded-[1px] bg-[#92400E] border border-white shrink-0 z-10" />
+                      ) : isApprox ? (
+                        <span className="w-3 h-3 rounded-full bg-white border-2 border-[#92400E] shrink-0 z-10" />
+                      ) : (
+                        <span className="w-3 h-3 rounded-full bg-[#1E3A5F] border-2 border-white ring-1 ring-[#1E3A5F]/20 shrink-0 z-10" />
+                      )}
+                      {!isLast && <div className="w-px flex-1 bg-[#D4D0C5]" />}
+                    </div>
+
+                    {/* Right event body */}
+                    <div
+                      className={`flex-1 min-w-0 pl-4 ${isLast ? "pb-1" : "pb-5"}`}
+                    >
+                      <div
+                        className={`p-3.5 border border-[#E2DFD7] ${
+                          ev.is_unresolved_window ? "hatch-unresolved" : "bg-[#FAF9F6]/60"
+                        }`}
+                      >
+                        <p className="text-[13px] text-[#171A21] leading-relaxed">
+                          {ev.description}
+                        </p>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-[#525B6B]">
+                          {ev.attribution && <span>{ev.attribution}</span>}
+                          {ev.attribution && ev.source_ref && <span>·</span>}
+                          {ev.source_ref && (
+                            <RefLink refId={ev.source_ref} onInspect={onInspectRef} />
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
-                ))
-              )}
+                );
+              })}
             </div>
-          </div>
+          )}
+        </div>
+      )}
 
-          {/* Key Facts & Statements */}
-          <div className="lg:col-span-5 bg-white border border-[#E2DFD7]">
-            <div className="px-5 py-3.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex items-center justify-between gap-2">
+      {/* Full-Width Key Facts & Statements Below Timeline */}
+      {!isEmptyChronology && (
+        <div className="w-full bg-white border border-[#E2DFD7]">
+          <div className="px-5 py-3.5 border-b border-[#E2DFD7] bg-[#F5F3EE]/60 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#171A21]">
                 Key Facts &amp; Statements ({activeContext.length})
               </h2>
+              {unverifiedContextCount > 0 ? (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#92400E] bg-[#FCF8EE] border border-[#92400E]/30 px-2 py-0.5 rounded-[2px]">
+                  {unverifiedContextCount} pending verification
+                </span>
+              ) : (
+                activeContext.length > 0 && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#2E5E4E]">
+                    <CheckCircle2 className="w-3 h-3" /> All verified
+                  </span>
+                )
+              )}
+            </div>
+            <div className="flex items-center gap-3">
+              {unverifiedContextCount > 0 && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleVerifyAllContext}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-[#2E5E4E] hover:bg-[#244B3E] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Verify All ({unverifiedContextCount})
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowManualCtx((s) => !s)}
@@ -996,6 +1004,16 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                 + Add
               </button>
             </div>
+          </div>
+
+          {unverifiedContextCount > 0 && (
+            <div className="px-5 py-2.5 border-b border-[#E2DFD7] bg-[#FCF8EE] flex items-center gap-2 text-xs text-[#5A2D0C]">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#92400E] shrink-0" />
+              <span>
+                Verify extracted key facts below to mark Notes &amp; Timeline complete.
+              </span>
+            </div>
+          )}
 
             {activeContext.length > 0 && (
               <div className="px-4 py-2 border-b border-[#ECE9E2] bg-[#FAF9F6] flex flex-wrap gap-1">
@@ -1124,9 +1142,13 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                           >
                             {formatCategoryLabel(ctx.category)}
                           </span>
-                          {isVerified && (
+                          {isVerified ? (
                             <span className="inline-flex items-center gap-0.5 text-[#2E5E4E]">
                               <CheckCircle2 className="w-3 h-3" /> Verified
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[#92400E] font-medium">
+                              Pending verification
                             </span>
                           )}
                         </div>
@@ -1136,8 +1158,9 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                               type="button"
                               disabled={busy}
                               onClick={() => handleVerifyContext(ctx)}
-                              className="text-[#2E5E4E] hover:underline cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 font-medium bg-[#EFF6F3] border border-[#2E5E4E]/30 text-[#2E5E4E] hover:bg-[#2E5E4E] hover:text-white rounded-[2px] transition-colors cursor-pointer"
                             >
+                              <Check className="w-3 h-3" />
                               Verify
                             </button>
                           )}
@@ -1239,11 +1262,8 @@ export const NotesChronologyView: React.FC<NotesChronologyViewProps> = ({
                 })
               )}
             </div>
-          </div>
         </div>
       )}
-
-      {!isEmptyChronology && renderFieldNotesSection()}
     </div>
   );
 };

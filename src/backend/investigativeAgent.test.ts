@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  cleanAssistantResponse,
   executeAgentTool,
   extractValidCitedRefs,
+  mergeContinuation,
   runInvestigativeAgentTurn,
   type AgentCaseSnapshot,
 } from "./investigativeAgent.ts";
@@ -253,4 +255,137 @@ test("runInvestigativeAgentTurn grounded fallback answers Harbor Room questions 
   assert.ok(cmpRes.reply.includes("20:45"));
   assert.ok(cmpRes.cited_refs.includes("context.CTX002"));
   assert.ok(cmpRes.cited_refs.includes("context.CTX003"));
+});
+
+test("cleanAssistantResponse preserves complete Markdown tables and strips internal tool names", () => {
+  const sample = [
+    "Here is how their statements line up (see query_timeline and check_internal_validations).",
+    "",
+    "| Account | Claim | Tension |",
+    "|-------------------|-------------------------|------------------------------|",
+    "| Elena Bruness | Saw Hayes leave at 21:02 | Matches lobby keycard 21:03 |",
+    "| Marcus Hayes | Says he left at 20:45 | 17-minute gap from keycard |",
+    "",
+    "That 17-minute discrepancy is worth pressing Hayes on next.",
+  ].join("\n");
+
+  const cleaned = cleanAssistantResponse(sample);
+  assert.ok(cleaned.includes("|-------------------|-------------------------|------------------------------|"));
+  assert.ok(cleaned.includes("| Elena Bruness | Saw Hayes leave at 21:02 | Matches lobby keycard 21:03 |"));
+  assert.ok(cleaned.includes("| Marcus Hayes | Says he left at 20:45 | 17-minute gap from keycard |"));
+  assert.ok(!cleaned.includes("query_timeline"));
+  assert.ok(!cleaned.includes("check_internal_validations"));
+});
+
+test("mergeContinuation deduplicates overlapping phrases and repeated table headers", () => {
+  const part1 =
+    "| Person | Time |\n|--------|------|\n| Elena Bruness | 21:02 |";
+  const part2 =
+    "| Person | Time |\n|--------|------|\n| Marcus Hayes | 20:45 |\n\nWorth verifying lobby footage.";
+  const merged = mergeContinuation(part1, part2);
+
+  assert.equal(merged.match(/\| Person \| Time \|/g)?.length, 1);
+  assert.ok(merged.includes("| Elena Bruness | 21:02 |"));
+  assert.ok(merged.includes("| Marcus Hayes | 20:45 |"));
+  assert.ok(merged.includes("Worth verifying lobby footage."));
+
+  const overlapA = "The keycard swipe at 21:03 puts Marcus Hayes in the lobby ";
+  const overlapB = "in the lobby 18 minutes after he claims to have left.";
+  const mergedOverlap = mergeContinuation(overlapA, overlapB);
+  assert.equal(
+    mergedOverlap,
+    "The keycard swipe at 21:03 puts Marcus Hayes in the lobby 18 minutes after he claims to have left."
+  );
+});
+
+test("get_full_case_records exposes verbatim notes, unreviewed detections, and open questions", () => {
+  const snap = buildHarborSnapshot();
+  snap.detections = [
+    {
+      ref: "det.D1",
+      photo_ref: "photo.P001",
+      label: "Broken wine glass",
+      confidence: 0.72,
+      disposition: "unreviewed",
+      evidence_ref: null,
+    },
+  ];
+  snap.open_questions = [
+    {
+      question_id: "Q1",
+      question: "Was corridor CCTV backed up for 20:40-21:10?",
+      resolved: false,
+    },
+  ];
+
+  const full = executeAgentTool(snap, "get_full_case_records", { section: "all" });
+  const data = full.data as {
+    field_notes: Array<{ full_text: string }>;
+    unreviewed_photo_detections: Array<{ label: string }>;
+    open_questions: Array<{ question: string }>;
+  };
+  assert.ok(data.field_notes[0].full_text.includes("Elena Bruness stated"));
+  assert.equal(data.unreviewed_photo_detections[0]?.label, "Broken wine glass");
+  assert.ok(data.open_questions[0]?.question.includes("corridor CCTV"));
+});
+
+test("runInvestigativeAgentTurn automatically continues when Groq stops with finish_reason='length'", async () => {
+  const prevKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-groq-key-unit";
+  try {
+    const snap = buildHarborSnapshot();
+    let callCount = 0;
+    const mockFetch = (async () => {
+      callCount += 1;
+      const body =
+        callCount === 1
+          ? {
+              model: "mock-llama",
+              choices: [
+                {
+                  finish_reason: "length",
+                  message: {
+                    role: "assistant",
+                    content:
+                      "Comparing the two timelines (note.N001):\n\n| Person | Stated Departure |\n|--------|------------------|\n| Elena Bruness | Around 21:02 (context.CTX002) |",
+                  },
+                },
+              ],
+            }
+          : {
+              model: "mock-llama",
+              choices: [
+                {
+                  finish_reason: "stop",
+                  message: {
+                    role: "assistant",
+                    content:
+                      "| Marcus Hayes | 20:45 (context.CTX003) |\n\nThat puts a 17-minute gap against the 21:03 lobby keycard.",
+                  },
+                },
+              ],
+            };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const res = await runInvestigativeAgentTurn({
+      snapshot: snap,
+      history: [],
+      userMessage: "Compare their departure times in a table.",
+      useLlm: true,
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(callCount, 2);
+    assert.equal(res.used_fallback, false);
+    assert.ok(res.reply.includes("| Elena Bruness | Around 21:02 (context.CTX002) |"));
+    assert.ok(res.reply.includes("| Marcus Hayes | 20:45 (context.CTX003) |"));
+    assert.ok(res.reply.includes("17-minute gap"));
+  } finally {
+    if (prevKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = prevKey;
+  }
 });

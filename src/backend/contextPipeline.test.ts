@@ -243,3 +243,18 @@ test("verifyExtractionCoverage detects omitted timestamps so targeted recovery t
   assert.equal(partialCov.is_complete, false);
   assert.ok(partialCov.missing_temporal_mentions.length >= 15);
 });
+
+test("case investigator and note author are excluded from People Involved entities", async () => {
+  const result = await runCoordinatedNoteExtraction({
+    noteText: HARBOR_ROOM_FIELD_NOTE,
+    noteType: "observation",
+    author: "Det. Mara Lin",
+    investigator: "Det. Mara Lin",
+    useGroq: false,
+  });
+  const names = result.entities.map((e) => e.canonical_name.toLowerCase());
+  assert.equal(names.some((n) => n.includes("mara lin")), false, `investigator leaked into entities: ${names.join(", ")}`);
+  assert.ok(names.some((n) => n.includes("thomas reed")));
+  assert.ok(names.some((n) => n.includes("elena bruness")));
+});
+

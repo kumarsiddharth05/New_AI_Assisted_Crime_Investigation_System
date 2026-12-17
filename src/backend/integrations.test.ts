@@ -36,6 +36,13 @@ import {
 } from "./image.ts";
 import { runRoboflowSam3Detection, sanitizeSecret } from "./roboflow.ts";
 import { WorkspaceStore } from "./workspaceStore.ts";
+import {
+  routeChatCompletion,
+  routeChatStreamCompletion,
+  routeJsonCompletion,
+  sanitizeLlmError,
+  type GeminiInvoker,
+} from "./llmRouter.ts";
 
 function makeSolidPatternRgb(width: number, height: number): Uint8Array {
   const rgb = new Uint8Array(width * height * 3);
@@ -494,3 +501,137 @@ test("Real PNG/JPEG decoding, EXIF orientation 6 rotation, real-photo orthorecti
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("llmRouter fails over invisibly across Groq -> Cloudflare -> Gemini -> NVIDIA and redacts all provider secrets", async () => {
+  const envNames = [
+    "GROQ_API_KEY",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_API_TOKEN",
+    "GEMINI_API_KEY",
+    "NVIDIA_API_KEY",
+    "ROBOFLOW_API_KEY",
+  ] as const;
+  const saved = new Map<string, string | undefined>(envNames.map((k) => [k, process.env[k]]));
+
+  process.env.GROQ_API_KEY = "gsk_secret_groq_abc123";
+  process.env.CLOUDFLARE_ACCOUNT_ID = "cf_acct_secret_xyz789";
+  process.env.CLOUDFLARE_API_TOKEN = "cf_tok_secret_uvw456";
+  process.env.GEMINI_API_KEY = "AIza_secret_gemini_999";
+  process.env.NVIDIA_API_KEY = "nvapi_secret_nvidia_888";
+  process.env.ROBOFLOW_API_KEY = "rf_secret_roboflow_777";
+
+  try {
+    // 1) All 6 provider secrets must be redacted in errors
+    const dirty =
+      "Error using gsk_secret_groq_abc123 cf_acct_secret_xyz789 cf_tok_secret_uvw456 AIza_secret_gemini_999 nvapi_secret_nvidia_888 rf_secret_roboflow_777";
+    const clean = sanitizeLlmError(dirty);
+    for (const secret of [
+      "gsk_secret_groq_abc123",
+      "cf_acct_secret_xyz789",
+      "cf_tok_secret_uvw456",
+      "AIza_secret_gemini_999",
+      "nvapi_secret_nvidia_888",
+      "rf_secret_roboflow_777",
+    ]) {
+      assert.equal(clean.includes(secret), false, `Secret ${secret} must be redacted`);
+    }
+
+    // 2) Groq & Cloudflare fail -> Gemini succeeds on routeJsonCompletion
+    const callOrder: string[] = [];
+    const mockFetchFailGroqAndCf: typeof fetch = async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes("groq.com")) {
+        callOrder.push("groq");
+        return new Response("groq rate limit", { status: 429 });
+      }
+      if (urlStr.includes("cloudflare.com")) {
+        callOrder.push("cloudflare");
+        return new Response("cf unavailable", { status: 503 });
+      }
+      callOrder.push("nvidia");
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ ok: true, from: "nvidia" }) } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const geminiOkInvoker: GeminiInvoker = async () => {
+      callOrder.push("gemini");
+      return {
+        text: JSON.stringify({ ok: true, from: "gemini" }),
+        toolCalls: [],
+        finishReason: "stop",
+      };
+    };
+
+    const jsonRes = await routeJsonCompletion({
+      systemPrompt: "Return JSON",
+      userPrompt: "Ping",
+      fetchImpl: mockFetchFailGroqAndCf,
+      geminiInvoker: geminiOkInvoker,
+    });
+    assert.equal(jsonRes.provider, "gemini");
+    assert.equal(jsonRes.parsed.from, "gemini");
+    assert.deepEqual(callOrder, ["groq", "cloudflare", "gemini"]);
+
+    // 3) Groq, Cloudflare, and Gemini fail -> NVIDIA succeeds on routeChatCompletion
+    const chatOrder: string[] = [];
+    const geminiFailInvoker: GeminiInvoker = async () => {
+      chatOrder.push("gemini");
+      throw new Error("gemini quota exceeded");
+    };
+    const mockFetchAllTheWayToNvidia: typeof fetch = async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes("groq.com")) {
+        chatOrder.push("groq");
+        return new Response("down", { status: 502 });
+      }
+      if (urlStr.includes("cloudflare.com")) {
+        chatOrder.push("cloudflare");
+        return new Response("down", { status: 502 });
+      }
+      chatOrder.push("nvidia");
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "NVIDIA backup answer" }, finish_reason: "stop" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const chatRes = await routeChatCompletion({
+      messages: [{ role: "user", content: "Check status" }],
+      fetchImpl: mockFetchAllTheWayToNvidia,
+      geminiInvoker: geminiFailInvoker,
+    });
+    assert.equal(chatRes.provider, "nvidia");
+    assert.equal(chatRes.message.content, "NVIDIA backup answer");
+    assert.deepEqual(chatOrder, ["groq", "cloudflare", "gemini", "nvidia"]);
+
+    // 4) Streaming failover when Groq & Cloudflare fail before emitting any token -> Gemini streams cleanly
+    const streamedTokens: string[] = [];
+    const streamGeminiOk: GeminiInvoker = async ({ onToken }) => {
+      onToken?.("Hello ");
+      onToken?.("world.");
+      return { text: "Hello world.", toolCalls: [], finishReason: "stop" };
+    };
+    const streamRes = await routeChatStreamCompletion({
+      messages: [{ role: "user", content: "Stream check" }],
+      fetchImpl: mockFetchFailGroqAndCf,
+      geminiInvoker: streamGeminiOk,
+      onToken: (t) => streamedTokens.push(t),
+    });
+    assert.equal(streamRes.provider, "gemini");
+    assert.equal(streamRes.message.content, "Hello world.");
+    assert.deepEqual(streamedTokens, ["Hello ", "world."]);
+  } finally {
+    for (const k of envNames) {
+      const prev = saved.get(k);
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+  }
+});
+

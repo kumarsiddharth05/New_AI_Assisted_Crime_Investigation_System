@@ -61,7 +61,7 @@ export const DossierStudioView: React.FC<DossierStudioViewProps> = ({
     }
   };
 
-  const hasFloorplan = workspace.calibrations.some((c) =>
+  const hasFloorPlan = workspace.calibrations.some((c) =>
     c.revisions.some((r) => r.revision.confirmation_status === "confirmed")
   );
 
@@ -84,9 +84,9 @@ export const DossierStudioView: React.FC<DossierStudioViewProps> = ({
       tab: "plates",
     },
     {
-      label: "Floorplan",
-      detail: hasFloorplan ? "Ready" : "Not generated",
-      ready: hasFloorplan,
+      label: "Floor Plan",
+      detail: hasFloorPlan ? "Ready" : "Not generated",
+      ready: hasFloorPlan,
       tab: "spatial",
     },
     {
@@ -167,9 +167,9 @@ export const DossierStudioView: React.FC<DossierStudioViewProps> = ({
             {(
               [
                 ["include_photos", "Scene photographs"],
-                ["include_spatial", "2D floorplan & estimated distances"],
-                ["include_notes", "Confirmed evidence & field notes"],
-                ["include_timeline", "Timeline & witness statements"],
+                ["include_spatial", "2D floor plan & estimated distances"],
+                ["include_notes", "Confirmed evidence & key facts"],
+                ["include_timeline", "Timeline & people involved"],
                 ["include_analysis", "Review notes & open questions"],
               ] as const
             ).map(([key, label]) => (

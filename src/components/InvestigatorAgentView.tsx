@@ -6,6 +6,7 @@ import type {
   WorkspaceActionCue,
   WorkspaceTab,
 } from "../types.ts";
+import { parseMarkdownBlocks } from "../utils/markdownParser.ts";
 import { RefLink } from "./RefLink.tsx";
 import {
   ChevronDown,
@@ -25,25 +26,32 @@ interface InvestigatorAgentViewProps {
 }
 
 const REF_PATTERN =
-  /\b((?:photo|evidence|det|detection|note|context|timeline|plane|meas|measurement|calibration|entity)\.[A-Za-z0-9_-]+|CTX\d+|P\d+|M\d+)\b/g;
+  /\b((?:photo|evidence|det|detection|note|context|timeline|plane|meas|measurement|calibration|entity)\.[A-Za-z0-9_-]+|CTX\d+|C\d+|E\d+|T\d+|N\d+|D\d+|P\d+|M\d+)\b/g;
 
 function formatToolLabel(tool: string): string {
   const labels: Record<string, string> = {
+    get_full_case_records: "Full case records",
+    get_person_profile: "Person profile",
+    compare_accounts: "Statement comparison",
+    query_timeline: "Chronology & timing",
+    query_spatial_evidence: "Floor Plan & physical evidence",
+    search_field_notes: "Field notes",
+    check_internal_validations: "Gaps & verification checks",
     get_case_overview: "Case summary",
     get_entity_profile: "Person details",
     list_entities: "People directory",
     search_notes: "Field notes",
     get_timeline: "Timeline",
     compare_statements: "Witness statements",
-    get_evidence_and_spatial: "Evidence & floorplan",
+    get_evidence_and_spatial: "Evidence & floor plan",
     get_open_questions: "Open questions",
   };
   return labels[tool] ?? tool.replace(/_/g, " ");
 }
 
-function renderTextWithRefs(
+function renderRefsInSingleSegment(
   text: string,
-  validRefSet: Set<string>,
+  refAliasMap: Map<string, string>,
   onInspectRef: (ref: string) => void,
   keyPrefix: string
 ): React.ReactNode[] {
@@ -57,152 +65,168 @@ function renderTextWithRefs(
     const start = match.index;
     const raw = match[1];
     if (start > lastIdx) {
-      nodes.push(renderInlineFormatting(text.slice(lastIdx, start), `${keyPrefix}-t-${idx++}`));
+      nodes.push(text.slice(lastIdx, start));
     }
-    if (validRefSet.has(raw)) {
+    const resolved = refAliasMap.get(raw);
+    if (resolved) {
       nodes.push(
         <RefLink
           key={`${keyPrefix}-r-${idx++}`}
-          refId={raw}
+          refId={resolved}
           onInspect={onInspectRef}
           className="mx-0.5"
         />
       );
     } else {
-      nodes.push(
-        <span key={`${keyPrefix}-m-${idx++}`} className="font-mono text-[12px] text-[#171A21]">
-          {raw}
-        </span>
-      );
+      nodes.push(text.slice(start, start + raw.length));
     }
     lastIdx = start + raw.length;
   }
 
   if (lastIdx < text.length) {
-    nodes.push(renderInlineFormatting(text.slice(lastIdx), `${keyPrefix}-end`));
+    nodes.push(text.slice(lastIdx));
   }
 
   return nodes;
 }
 
-function renderInlineFormatting(segment: string, keyPrefix: string): React.ReactNode {
-  const parts = segment.split(/(\*\*[^*]+\*\*|\*[^*\n]+\*)/g);
-  if (parts.length === 1) return segment;
+function renderRefsInPlainText(
+  text: string,
+  refAliasMap: Map<string, string>,
+  onInspectRef: (ref: string) => void,
+  keyPrefix: string
+): React.ReactNode[] {
+  const segments = text.split(/<br\s*\/?>/gi);
+  const out: React.ReactNode[] = [];
+  segments.forEach((seg, sIdx) => {
+    if (sIdx > 0) {
+      out.push(<br key={`${keyPrefix}-br-${sIdx}`} />);
+    }
+    out.push(...renderRefsInSingleSegment(seg, refAliasMap, onInspectRef, `${keyPrefix}-s${sIdx}`));
+  });
+  return out;
+}
+
+function renderTextWithRefs(
+  text: string,
+  refAliasMap: Map<string, string>,
+  onInspectRef: (ref: string) => void,
+  keyPrefix: string
+): React.ReactNode {
+  const parts = text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g);
+  if (parts.length === 1) {
+    return <>{renderRefsInPlainText(text, refAliasMap, onInspectRef, keyPrefix)}</>;
+  }
   return (
-    <React.Fragment key={keyPrefix}>
+    <>
       {parts.map((part, i) => {
+        if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+          const inner = part.slice(1, -1);
+          const resolved = refAliasMap.get(inner);
+          if (resolved) {
+            return (
+              <RefLink
+                key={`${keyPrefix}-cr-${i}`}
+                refId={resolved}
+                onInspect={onInspectRef}
+                className="mx-0.5"
+              />
+            );
+          }
+          return (
+            <code
+              key={`${keyPrefix}-c-${i}`}
+              className="font-mono text-[12px] bg-[#F5F3EE] border border-[#E2DFD7] px-1 py-0.5 rounded-[2px] text-[#171A21]"
+            >
+              {inner}
+            </code>
+          );
+        }
         if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
           return (
-            <strong key={i} className="font-semibold text-[#171A21]">
-              {part.slice(2, -2)}
+            <strong key={`${keyPrefix}-b-${i}`} className="font-semibold text-[#171A21]">
+              {renderRefsInPlainText(part.slice(2, -2), refAliasMap, onInspectRef, `${keyPrefix}-b-${i}`)}
             </strong>
           );
         }
         if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
           return (
-            <em key={i} className="italic text-[#2B3340]">
-              {part.slice(1, -1)}
+            <em key={`${keyPrefix}-i-${i}`} className="italic text-[#2B3340]">
+              {renderRefsInPlainText(part.slice(1, -1), refAliasMap, onInspectRef, `${keyPrefix}-i-${i}`)}
             </em>
           );
         }
-        return <React.Fragment key={i}>{part}</React.Fragment>;
+        return (
+          <React.Fragment key={`${keyPrefix}-p-${i}`}>
+            {renderRefsInPlainText(part, refAliasMap, onInspectRef, `${keyPrefix}-p-${i}`)}
+          </React.Fragment>
+        );
       })}
-    </React.Fragment>
+    </>
   );
 }
 
+const ALIGN_CLASS: Record<"left" | "center" | "right", string> = {
+  left: "text-left",
+  center: "text-center",
+  right: "text-right",
+};
+
 function FormattedAssistantBody({
   content,
-  validRefSet,
+  refAliasMap,
   onInspectRef,
 }: {
   content: string;
-  validRefSet: Set<string>;
+  refAliasMap: Map<string, string>;
   onInspectRef: (ref: string) => void;
 }) {
-  const blocks = useMemo(
-    () => content.split(/\n{2,}/).filter((b) => b.trim().length > 0),
-    [content]
-  );
+  const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
 
   return (
-    <div className="space-y-3 text-[13.5px] leading-relaxed text-[#171A21] break-words overflow-hidden">
+    <div className="space-y-3.5 text-[14px] leading-[1.68] text-[#171A21] break-words overflow-hidden">
       {blocks.map((block, bIdx) => {
-        const lines = block.split("\n").filter((l) => l.trim().length > 0);
-        if (lines.length === 0) return null;
-
-        if (/^#{1,4}\s+/.test(lines[0])) {
-          const headingText = lines[0].replace(/^#{1,4}\s+/, "").trim();
-          const restLines = lines.slice(1);
-          const restIsList =
-            restLines.length > 0 && restLines.every((l) => /^\s*(?:[-*•]|\d+\.)\s+/.test(l));
+        if (block.type === "heading") {
+          const cls =
+            block.level <= 2
+              ? "font-serif text-[17px] font-semibold text-[#171A21] pt-1.5"
+              : block.level === 3
+                ? "text-[14.5px] font-semibold text-[#1E3A5F] pt-1"
+                : "text-[14px] font-semibold text-[#171A21] pt-0.5";
           return (
-            <div key={bIdx} className="space-y-1.5 pt-1">
-              <h4 className="text-xs font-semibold uppercase tracking-[0.06em] text-[#1E3A5F] border-b border-[#ECE9E2] pb-1">
-                {renderTextWithRefs(headingText, validRefSet, onInspectRef, `b${bIdx}-h`)}
-              </h4>
-              {restIsList ? (
-                <ul className="space-y-1.5 pl-4 list-disc marker:text-[#525B6B]">
-                  {restLines.map((line, lIdx) => (
-                    <li key={lIdx} className="pl-1">
-                      {renderTextWithRefs(
-                        line.replace(/^\s*(?:[-*•]|\d+\.)\s+/, ""),
-                        validRefSet,
-                        onInspectRef,
-                        `b${bIdx}-hl${lIdx}`
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                restLines.length > 0 && (
-                  <p>
-                    {restLines.map((line, lIdx) => (
-                      <React.Fragment key={lIdx}>
-                        {lIdx > 0 && <br />}
-                        {renderTextWithRefs(line, validRefSet, onInspectRef, `b${bIdx}-hp${lIdx}`)}
-                      </React.Fragment>
-                    ))}
-                  </p>
-                )
-              )}
-            </div>
+            <h4 key={bIdx} className={cls}>
+              {renderTextWithRefs(block.text, refAliasMap, onInspectRef, `b${bIdx}-h`)}
+            </h4>
           );
         }
 
-        if (lines.length >= 2 && lines[0].trim().startsWith("|") && lines[1].includes("---")) {
-          const parseRow = (row: string) =>
-            row
-              .trim()
-              .replace(/^\|/, "")
-              .replace(/\|$/, "")
-              .split("|")
-              .map((c) => c.trim());
-          const headers = parseRow(lines[0]);
-          const bodyRows = lines.slice(2).filter((l) => l.includes("|")).map(parseRow);
+        if (block.type === "table") {
           return (
-            <div key={bIdx} className="overflow-x-auto border border-[#E2DFD7]">
-              <table className="w-full text-[12px] text-left border-collapse">
+            <div key={bIdx} className="overflow-x-auto border border-[#E2DFD7] bg-white my-1">
+              <table className="w-full text-[13px] text-left border-collapse">
                 <thead className="bg-[#F5F3EE] border-b border-[#E2DFD7]">
                   <tr>
-                    {headers.map((h, hi) => (
+                    {block.headers.map((h, hi) => (
                       <th
                         key={hi}
-                        className="px-2.5 py-1.5 text-[11px] text-[#525B6B] font-semibold"
+                        className={`px-3 py-2 text-[12px] text-[#171A21] font-semibold ${ALIGN_CLASS[block.alignments[hi] ?? "left"]}`}
                       >
-                        {renderTextWithRefs(h, validRefSet, onInspectRef, `b${bIdx}-th${hi}`)}
+                        {renderTextWithRefs(h, refAliasMap, onInspectRef, `b${bIdx}-th${hi}`)}
                       </th>
                     ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#ECE9E2]">
-                  {bodyRows.map((row, ri) => (
-                    <tr key={ri} className="bg-white">
+                  {block.rows.map((row, ri) => (
+                    <tr key={ri} className="bg-white hover:bg-[#FAF9F6] transition-colors">
                       {row.map((cell, ci) => (
-                        <td key={ci} className="px-2.5 py-1.5 align-top">
+                        <td
+                          key={ci}
+                          className={`px-3 py-2 align-top leading-relaxed tabular-nums ${ALIGN_CLASS[block.alignments[ci] ?? "left"]}`}
+                        >
                           {renderTextWithRefs(
                             cell,
-                            validRefSet,
+                            refAliasMap,
                             onInspectRef,
                             `b${bIdx}-td${ri}-${ci}`
                           )}
@@ -216,29 +240,69 @@ function FormattedAssistantBody({
           );
         }
 
-        const isList = lines.every((l) => /^\s*(?:[-*•]|\d+\.)\s+/.test(l));
-        if (isList) {
+        if (block.type === "list") {
+          const ListTag = block.ordered ? "ol" : "ul";
           return (
-            <ul key={bIdx} className="space-y-1.5 pl-4 list-disc marker:text-[#525B6B]">
-              {lines.map((line, lIdx) => {
-                const cleaned = line.replace(/^\s*(?:[-*•]|\d+\.)\s+/, "");
-                return (
-                  <li key={lIdx} className="pl-1">
-                    {renderTextWithRefs(cleaned, validRefSet, onInspectRef, `b${bIdx}-l${lIdx}`)}
-                  </li>
-                );
-              })}
-            </ul>
+            <ListTag
+              key={bIdx}
+              className={`space-y-1.5 pl-5 ${block.ordered ? "list-decimal" : "list-disc"} marker:text-[#525B6B] leading-[1.65]`}
+            >
+              {block.items.map((item, lIdx) => (
+                <li key={lIdx} className="pl-1">
+                  {renderTextWithRefs(item.text, refAliasMap, onInspectRef, `b${bIdx}-l${lIdx}`)}
+                  {item.children && item.children.length > 0 && (
+                    <ul className="mt-1 space-y-1 pl-4 list-[circle] marker:text-[#6B7280]">
+                      {item.children.map((child, cIdx) => (
+                        <li key={cIdx} className="pl-1">
+                          {renderTextWithRefs(
+                            child,
+                            refAliasMap,
+                            onInspectRef,
+                            `b${bIdx}-l${lIdx}-c${cIdx}`
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              ))}
+            </ListTag>
           );
         }
+
+        if (block.type === "blockquote") {
+          return (
+            <blockquote
+              key={bIdx}
+              className="border-l-2 border-[#D4D0C5] pl-3.5 py-0.5 text-[13.5px] italic text-[#374151] space-y-1"
+            >
+              {block.lines.map((line, lIdx) => (
+                <p key={lIdx}>
+                  {renderTextWithRefs(line, refAliasMap, onInspectRef, `b${bIdx}-q${lIdx}`)}
+                </p>
+              ))}
+            </blockquote>
+          );
+        }
+
+        if (block.type === "code") {
+          return (
+            <pre
+              key={bIdx}
+              className="bg-[#F5F3EE] border border-[#E2DFD7] p-3 text-[12px] font-mono overflow-x-auto text-[#171A21]"
+            >
+              <code>{block.code}</code>
+            </pre>
+          );
+        }
+
+        if (block.type === "hr") {
+          return <hr key={bIdx} className="border-t border-[#E2DFD7] my-2" />;
+        }
+
         return (
           <p key={bIdx}>
-            {lines.map((line, lIdx) => (
-              <React.Fragment key={lIdx}>
-                {lIdx > 0 && <br />}
-                {renderTextWithRefs(line, validRefSet, onInspectRef, `b${bIdx}-p${lIdx}`)}
-              </React.Fragment>
-            ))}
+            {renderTextWithRefs(block.text, refAliasMap, onInspectRef, `b${bIdx}-p`)}
           </p>
         );
       })}
@@ -256,38 +320,79 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
   const [messages, setMessages] = useState<AgentMessageDTO[]>(workspace.agent_messages ?? []);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [streamStatus, setStreamStatus] = useState<string>("Reviewing case records…");
+  const [streamText, setStreamText] = useState<string>("");
   const [clearing, setClearing] = useState(false);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     setMessages(workspace.agent_messages ?? []);
   }, [workspace.case.case_id, workspace.agent_messages]);
 
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, sending]);
+    let cancelled = false;
+    api
+      .getAgentMessages(workspace.case.case_id)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.messages)) {
+          setMessages((prev) => {
+            const pending = prev.filter((m) => m.message_id.startsWith("pending-"));
+            return pending.length > 0 ? [...res.messages, ...pending] : res.messages;
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace.case.case_id]);
 
-  const validRefSet = useMemo(() => {
-    const s = new Set<string>();
-    for (const p of workspace.photos) s.add(p.ref);
-    for (const e of workspace.evidence) s.add(e.ref);
-    for (const d of workspace.detections) s.add(d.ref);
-    for (const n of workspace.notes) s.add(n.ref);
-    for (const c of workspace.confirmed_context) {
-      s.add(c.context_id);
-      s.add(`context.${c.context_id}`);
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages.length, sending, streamText]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(160, Math.max(44, el.scrollHeight))}px`;
+  }, [draft]);
+
+  const refAliasMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (canonical: string) => {
+      map.set(canonical, canonical);
+      if (canonical.includes(".")) {
+        const short = canonical.split(".")[1];
+        if (short && !map.has(short)) map.set(short, canonical);
+      }
+    };
+    for (const p of workspace.photos) {
+      add(p.ref);
+      map.set(p.photo_id, p.ref);
     }
-    for (const t of workspace.timeline) s.add(t.ref);
+    for (const e of workspace.evidence) add(e.ref);
+    for (const d of workspace.detections) add(d.ref);
+    for (const n of workspace.notes) add(n.ref);
+    for (const c of workspace.confirmed_context) {
+      const canonical = c.context_id.startsWith("context.") ? c.context_id : `context.${c.context_id}`;
+      add(canonical);
+      map.set(c.context_id, canonical);
+    }
+    for (const t of workspace.timeline) add(t.ref);
     for (const pl of workspace.planes) {
-      s.add(pl.plane.plane_id);
-      s.add(`plane.${pl.plane.plane_id}`);
+      const canonical = `plane.${pl.plane.plane_id}`;
+      map.set(canonical, canonical);
+      map.set(pl.plane.plane_id, canonical);
     }
     for (const m of workspace.measurements) {
-      s.add(m.measurement.measurement_id);
-      s.add(`measurement.${m.measurement.measurement_id}`);
+      const canonical = `measurement.${m.measurement.measurement_id}`;
+      map.set(canonical, canonical);
+      map.set(m.measurement.measurement_id, canonical);
     }
-    return s;
+    return map;
   }, [workspace]);
 
   const activeContext = useMemo(
@@ -298,22 +403,9 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
   const entities = workspace.entities ?? [];
 
   const suggestedPrompts = useMemo(() => {
-    const prompts: string[] = [];
-
-    const personWithAttrs =
-      entities.find((e) => e.attributes.length > 0) ?? entities[0] ?? null;
-    if (personWithAttrs) {
-      const hasInjuryAttr = personWithAttrs.attributes.some((a) =>
-        /injur|lacerat|bruis|wound|hospital|bleed|wrist|head/i.test(a)
-      );
-      prompts.push(
-        hasInjuryAttr
-          ? `What do we know about ${personWithAttrs.canonical_name}'s injuries and status?`
-          : `What do the case records show about ${personWithAttrs.canonical_name}?`
-      );
-    } else {
-      prompts.push("Summarize the documented facts and open questions in this case.");
-    }
+    const prompts: string[] = [
+      "What do you think happened here, and where do the records still leave room for doubt?",
+    ];
 
     const witnessSpeakers = Array.from(
       new Set(
@@ -323,41 +415,37 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
       )
     );
     if (witnessSpeakers.length >= 2) {
-      prompts.push(`Compare ${witnessSpeakers[0]}'s and ${witnessSpeakers[1]}'s accounts.`);
+      prompts.push(
+        `Do ${witnessSpeakers[0]}'s and ${witnessSpeakers[1]}'s accounts contradict each other?`
+      );
     } else if (entities.length >= 2) {
       prompts.push(
         `Compare what we know about ${entities[0].canonical_name} and ${entities[1].canonical_name}.`
       );
     } else {
-      prompts.push("Are there any conflicting statements or unverified claims so far?");
+      prompts.push("Are there any conflicting claims or unverified details in the notes?");
     }
 
-    if (workspace.timeline.length > 0) {
-      prompts.push("How reliable is our current timeline of events?");
-    } else {
-      prompts.push("What times have been noted so far, and what is still missing?");
-    }
+    prompts.push("Where should we investigate further? Is there anything we might have overlooked?");
 
     if (workspace.evidence.length > 0 || workspace.planes.length > 0) {
-      prompts.push("Review the physical evidence and floorplan — what is mapped and what is off the floor?");
+      prompts.push(
+        "How do the physical evidence and floor plan positions line up with the witness accounts?"
+      );
     } else {
-      prompts.push("What key gaps or follow-up steps should I check next?");
+      prompts.push("What key follow-up questions or evidence checks should we prioritize next?");
     }
 
     return prompts;
-  }, [
-    entities,
-    activeContext,
-    workspace.timeline.length,
-    workspace.evidence.length,
-    workspace.planes.length,
-  ]);
+  }, [entities, activeContext, workspace.evidence.length, workspace.planes.length]);
 
   const handleSend = async (textOverride?: string) => {
     const question = (textOverride ?? draft).trim();
     if (!question || sending) return;
 
     setSending(true);
+    setStreamText("");
+    setStreamStatus("Reviewing case records…");
     if (!textOverride) setDraft("");
 
     const optimisticUser: AgentMessageDTO = {
@@ -373,15 +461,24 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
     setMessages((prev) => [...prev, optimisticUser]);
 
     try {
-      const res = await api.sendAgentMessage(workspace.case.case_id, question);
+      const res = await api.sendAgentMessageStream(workspace.case.case_id, question, {
+        onStatus: (_stage, label) => {
+          if (label) setStreamStatus(label);
+        },
+        onToken: (delta) => {
+          setStreamText((prev) => prev + delta);
+        },
+      });
       setMessages((prev) => [
         ...prev.filter((m) => m.message_id !== optimisticUser.message_id),
         res.user_message,
         res.assistant_message,
       ]);
+      setStreamText("");
       await onRefresh();
     } catch (err) {
       setMessages((prev) => prev.filter((m) => m.message_id !== optimisticUser.message_id));
+      setStreamText("");
       onError(err instanceof Error ? err.message : "Could not get an answer right now.");
     } finally {
       setSending(false);
@@ -412,7 +509,7 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
   };
 
   return (
-    <div className="max-w-[1040px] mx-auto space-y-5">
+    <div className="max-w-[1000px] mx-auto space-y-5">
       {/* Clean Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E2DFD7] pb-4">
         <div>
@@ -420,7 +517,7 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
             Assistant
           </h1>
           <p className="text-xs text-[#525B6B] mt-0.5 tabular-nums">
-            Answers grounded in this case · {workspace.notes.length} note
+            Investigative partner grounded in {workspace.case.title} · {workspace.notes.length} note
             {workspace.notes.length === 1 ? "" : "s"} · {entities.length} people ·{" "}
             {workspace.timeline.length} events · {workspace.evidence.length} exhibit
             {workspace.evidence.length === 1 ? "" : "s"}
@@ -441,17 +538,18 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
       </div>
 
       {/* Conversational Workspace */}
-      <div className="bg-white border border-[#E2DFD7] flex flex-col min-h-[540px]">
-        <div className="flex-1 p-6 space-y-5 overflow-y-auto max-h-[620px]">
+      <div className="bg-white border border-[#E2DFD7] flex flex-col min-h-[560px]">
+        <div className="flex-1 p-6 space-y-5 overflow-y-auto max-h-[calc(100vh-280px)] min-h-[420px]">
           {messages.length === 0 ? (
-            <div className="py-8 max-w-2xl mx-auto space-y-6">
+            <div className="py-10 max-w-2xl mx-auto space-y-6">
               <div className="space-y-1.5">
                 <h2 className="font-serif text-[22px] font-semibold text-[#171A21]">
-                  Ask anything about {workspace.case.title}
+                  Work through {workspace.case.title} together
                 </h2>
-                <p className="text-xs text-[#525B6B] leading-relaxed">
-                  Compare witness statements, check timeline gaps, or review people, evidence, and
-                  floorplan details. Every answer links back to the source records.
+                <p className="text-[13px] text-[#525B6B] leading-relaxed">
+                  Test hypotheses, spot overlooked links across notes and witness accounts, examine
+                  physical evidence and spatial measurements, or plan next steps. Every reference
+                  opens the underlying record.
                 </p>
               </div>
 
@@ -462,7 +560,7 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
                     type="button"
                     disabled={sending}
                     onClick={() => void handleSend(prompt)}
-                    className="text-left p-3.5 bg-[#FAF9F6] border border-[#E2DFD7] hover:border-[#1E3A5F] hover:bg-white transition-colors text-[12.5px] text-[#171A21] leading-snug cursor-pointer disabled:opacity-50"
+                    className="text-left p-3.5 bg-[#FAF9F6] border border-[#E2DFD7] hover:border-[#1E3A5F] hover:bg-white transition-colors text-[13px] text-[#171A21] leading-snug cursor-pointer disabled:opacity-50"
                   >
                     {prompt}
                   </button>
@@ -479,16 +577,16 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
                   className={`flex ${isUser ? "justify-end" : "justify-start"}`}
                 >
                   {isUser ? (
-                    <div className="max-w-[78%] bg-[#F5F3EE] border border-[#D7D2C7] px-4 py-3 space-y-1">
-                      <p className="text-[13.5px] text-[#171A21] leading-relaxed whitespace-pre-wrap">
+                    <div className="max-w-[76%] bg-[#F5F3EE] border border-[#D7D2C7] px-4 py-2.5">
+                      <p className="text-[14px] text-[#171A21] leading-relaxed whitespace-pre-wrap">
                         {msg.content}
                       </p>
                     </div>
                   ) : (
-                    <div className="w-full max-w-[92%] bg-white border border-[#E2DFD7] border-l-[3px] border-l-[#1E3A5F] p-5 space-y-3">
+                    <div className="w-full max-w-[96%] bg-white border border-[#E2DFD7] px-6 py-5 space-y-3.5">
                       <FormattedAssistantBody
                         content={msg.content}
-                        validRefSet={validRefSet}
+                        refAliasMap={refAliasMap}
                         onInspectRef={onInspectRef}
                       />
 
@@ -543,10 +641,24 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
 
           {sending && (
             <div className="flex justify-start">
-              <div className="bg-[#FAF9F6] border border-[#E2DFD7] px-4 py-3 inline-flex items-center gap-2 text-xs text-[#1E3A5F]">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                Reviewing case records…
-              </div>
+              {streamText.trim().length > 0 ? (
+                <div className="w-full max-w-[96%] bg-white border border-[#E2DFD7] px-6 py-5 space-y-3">
+                  <FormattedAssistantBody
+                    content={streamText}
+                    refAliasMap={refAliasMap}
+                    onInspectRef={onInspectRef}
+                  />
+                  <div className="pt-2 border-t border-[#ECE9E2] inline-flex items-center gap-2 text-[11px] text-[#525B6B]">
+                    <Loader2 className="w-3 h-3 animate-spin text-[#1E3A5F]" />
+                    <span>{streamStatus}</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-[#FAF9F6] border border-[#E2DFD7] px-4 py-2.5 inline-flex items-center gap-2 text-xs text-[#1E3A5F]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{streamStatus}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -563,18 +675,19 @@ export const InvestigatorAgentView: React.FC<InvestigatorAgentViewProps> = ({
         >
           <div className="flex items-end gap-2.5">
             <textarea
+              ref={textareaRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
-              rows={2}
+              rows={1}
               disabled={sending}
-              placeholder="Ask about a person, compare witness accounts, check the timeline, or review evidence…"
-              className="flex-1 px-3.5 py-2.5 text-[13.5px] bg-white border border-[#D4D0C5] focus:outline-none focus:border-[#1E3A5F] rounded-[2px] resize-none"
+              placeholder="Ask what might be missing, compare witness accounts, test a theory, or follow up…"
+              className="flex-1 min-h-[44px] max-h-[160px] px-3.5 py-2.5 text-[14px] bg-white border border-[#D4D0C5] focus:outline-none focus:border-[#1E3A5F] rounded-[2px] resize-none leading-snug"
             />
             <button
               type="submit"
               disabled={sending || !draft.trim()}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 h-[42px] text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] disabled:opacity-45 cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1.5 px-4 h-[44px] text-xs font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] disabled:opacity-45 cursor-pointer shrink-0"
             >
               <Send className="w-3.5 h-3.5" />
               Ask

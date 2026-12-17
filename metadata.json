@@ -1,5 +1,8 @@
 {
   "name": "Forensic Investigation Dossier & Analysis Workspace",
   "description": "AI-assisted crime scene investigation workspace integrating photographic evidence review, calibrated 2D planar spatial reconstruction, deterministic timeline & consistency analysis, SQLite persistence, and archival PDF dossier generation.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

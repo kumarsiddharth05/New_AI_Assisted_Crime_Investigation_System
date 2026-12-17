@@ -67,6 +67,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  deleteCase: (caseId: string) =>
+    apiRequest<{ ok: boolean; deleted_case_id: string }>(`/api/cases/${encodeURIComponent(caseId)}`, {
+      method: "DELETE",
+    }),
   getWorkspace: (caseId: string) =>
     apiRequest<CaseWorkspacePayload>(`/api/cases/${encodeURIComponent(caseId)}/workspace`),
   getExportCaseContextUrl: (caseId: string, download = true) =>
@@ -83,6 +87,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  deletePhoto: (caseId: string, photoId: string) =>
+    apiRequest<{ ok: boolean; deleted_photo_id: string }>(
+      `/api/cases/${encodeURIComponent(caseId)}/photos/${encodeURIComponent(photoId)}`,
+      { method: "DELETE" }
+    ),
   runSam3Detection: (
     caseId: string,
     photoId: string,
@@ -144,6 +153,11 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  deleteEvidence: (caseId: string, evRef: string) =>
+    apiRequest<{ ok: boolean; deleted_evidence_ref: string }>(
+      `/api/cases/${encodeURIComponent(caseId)}/evidence/${encodeURIComponent(evRef)}`,
+      { method: "DELETE" }
+    ),
   createNote: (caseId: string, body: { text: string; note_type: string; author?: string }) =>
     apiRequest(`/api/cases/${encodeURIComponent(caseId)}/notes`, {
       method: "POST",
@@ -218,6 +232,14 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body ?? {}),
     }),
+  verifyAllContext: (caseId: string) =>
+    apiRequest<{ verified_count: number; confirmed_context: ConfirmedContextDTO[] }>(
+      `/api/cases/${encodeURIComponent(caseId)}/context/verify-all`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
   regenerateTimeline: (caseId: string) =>
     apiRequest(`/api/cases/${encodeURIComponent(caseId)}/timeline/regenerate`, { method: "POST" }),
   runAnalysis: (
@@ -266,6 +288,7 @@ export const api = {
       plane_name?: string;
       known_width_m?: number | null;
       known_length_m?: number | null;
+      require_dimensions?: boolean;
       use_sam3_surfaces?: boolean;
     }
   ) =>
@@ -296,6 +319,101 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ message, use_llm: opts?.use_llm !== false }),
     }),
+  sendAgentMessageStream: async (
+    caseId: string,
+    message: string,
+    opts?: {
+      use_llm?: boolean;
+      onStatus?: (stage: string, label: string) => void;
+      onToken?: (delta: string) => void;
+    }
+  ): Promise<{
+    user_message: AgentMessageDTO;
+    assistant_message: AgentMessageDTO;
+    used_fallback: boolean;
+    fallback_reason: string | null;
+  }> => {
+    const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/agent/messages/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message, use_llm: opts?.use_llm !== false }),
+    });
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j?.error) errMsg = j.error;
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new Error(errMsg);
+    }
+    if (!res.body) {
+      return api.sendAgentMessage(caseId, message, { use_llm: opts?.use_llm });
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalPayload: {
+      user_message: AgentMessageDTO;
+      assistant_message: AgentMessageDTO;
+      used_fallback: boolean;
+      fallback_reason: string | null;
+    } | null = null;
+
+    const handleBlock = (block: string) => {
+      const lines = block.split("\n");
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of lines) {
+        const line = rawLine.replace(/\r$/, "");
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+      if (eventName === "status") {
+        opts?.onStatus?.(String(parsed.stage ?? ""), String(parsed.label ?? ""));
+      } else if (eventName === "token") {
+        if (typeof parsed.delta === "string") opts?.onToken?.(parsed.delta);
+      } else if (eventName === "done") {
+        finalPayload = parsed as unknown as {
+          user_message: AgentMessageDTO;
+          assistant_message: AgentMessageDTO;
+          used_fallback: boolean;
+          fallback_reason: string | null;
+        };
+      } else if (eventName === "error") {
+        throw new Error(String(parsed.error ?? "Streaming response failed."));
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sepIdx = buffer.indexOf("\n\n");
+      while (sepIdx !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        if (block.trim()) handleBlock(block);
+        if (finalPayload) {
+          void reader.cancel().catch(() => {});
+          return finalPayload;
+        }
+        sepIdx = buffer.indexOf("\n\n");
+      }
+    }
+    if (buffer.trim()) handleBlock(buffer);
+    if (!finalPayload) {
+      throw new Error("Assistant response stream ended unexpectedly.");
+    }
+    return finalPayload;
+  },
   clearAgentMessages: (caseId: string) =>
     apiRequest<{ ok: boolean }>(`/api/cases/${encodeURIComponent(caseId)}/agent/messages`, {
       method: "DELETE",

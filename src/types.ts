@@ -36,6 +36,7 @@ export interface CaseListItem {
   measurement_count: number;
   note_count: number;
   pending_extraction_count: number;
+  unverified_context_count?: number;
   confirmed_context_count: number;
   timeline_count: number;
   analysis_count: number;
@@ -497,6 +498,8 @@ export interface CaseWorkspacePayload {
     source_fingerprint_sha256: string;
   };
   integrations?: {
+    llm_configured?: boolean;
+    configured_providers?: string[];
     groq_configured: boolean;
     groq_model: string;
     roboflow_configured: boolean;

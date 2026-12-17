@@ -8,6 +8,7 @@ import {
   Plus,
   ScanSearch,
   Search,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -49,7 +50,8 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
   const [selectedPhotoId, setSelectedPhotoId] = useState<string>(
     workspace.photos[0]?.photo_id ?? ""
   );
-  const [overlayMode, setOverlayMode] = useState<"confirmed" | "all">("all");
+  const [confirmRemovePhotoId, setConfirmRemovePhotoId] = useState<string | null>(null);
+  const [confirmRemoveEvRef, setConfirmRemoveEvRef] = useState<string | null>(null);
   const [dismissTarget, setDismissTarget] = useState<string | null>(null);
   const [dismissReason, setDismissReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -107,7 +109,6 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
       onConsumeActionCue?.();
     } else if (actionCue === "draw-region") {
       setDrawMode(true);
-      setOverlayMode("all");
       onConsumeActionCue?.();
     }
   }, [actionCue, onConsumeActionCue]);
@@ -195,25 +196,58 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
     if (!file) return;
     const reader = new FileReader();
     reader.onload = async () => {
       setBusy(true);
       try {
-        const res = await api.uploadPhoto(workspace.case.case_id, {
+        const res = (await api.uploadPhoto(workspace.case.case_id, {
           filename: file.name,
           room: upRoom.trim() || "Scene",
           standpoint: upStandpoint.trim() || "",
           data_base64: String(reader.result || ""),
-        });
+        })) as { photo?: { photo_id?: string } };
         setShowUpload(false);
         setUpRoom("");
         setUpStandpoint("");
-        await onRefresh();
-        const uploadedId = (res as { photo?: { photo_id?: string } }).photo?.photo_id;
+        const uploadedId = res?.photo?.photo_id;
         if (uploadedId) setSelectedPhotoId(uploadedId);
-        onNotify?.(`Photo added (${uploadedId ?? file.name}).`);
+        await onRefresh();
+
+        if (uploadedId) {
+          setDetecting(true);
+          try {
+            const detRes = await api.runSam3Detection(workspace.case.case_id, uploadedId, {
+              include_contextual: true,
+              confidence_threshold: 0.25,
+            });
+            await onRefresh();
+            const count = detRes.run_summary.retained_count;
+            onNotify?.(
+              count > 0
+                ? `Photo added (${uploadedId}) — detected ${count} item${count === 1 ? "" : "s"} to review.`
+                : `Photo added (${uploadedId}) — automatic scan found no new items. You can mark items manually.`
+            );
+          } catch (detErr) {
+            const msg = detErr instanceof Error ? detErr.message : "";
+            if (!roboflowConfigured || /not configured|api key|roboflow/i.test(msg)) {
+              onNotify?.(
+                `Photo added (${uploadedId}). Connect Roboflow for automatic detection, or click Mark Item to box evidence manually.`
+              );
+            } else {
+              onNotify?.(
+                `Photo added (${uploadedId}). Auto-detection could not complete; you can retry or click Mark Item.`
+              );
+            }
+          } finally {
+            setDetecting(false);
+          }
+        } else {
+          onNotify?.(`Photo added (${file.name}).`);
+        }
       } catch (err) {
         onError(err instanceof Error ? err.message : "Photo upload failed.");
       } finally {
@@ -221,6 +255,37 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
       }
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleRemovePhoto = async (photoId: string) => {
+    setBusy(true);
+    try {
+      await api.deletePhoto(workspace.case.case_id, photoId);
+      setConfirmRemovePhotoId(null);
+      setDrawMode(false);
+      setDraftBox(null);
+      await onRefresh();
+      onNotify?.(`Photo ${photoId} removed.`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to remove photo.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveEvidence = async (evRef: string) => {
+    setBusy(true);
+    try {
+      await api.deleteEvidence(workspace.case.case_id, evRef);
+      setConfirmRemoveEvRef(null);
+      if (editingEvRef === evRef) setEditingEvRef(null);
+      await onRefresh();
+      onNotify?.("Confirmed exhibit removed.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to remove exhibit.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleDetectObjects = async () => {
@@ -237,7 +302,6 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
         custom_prompts: customList,
         confidence_threshold: 0.25,
       });
-      setOverlayMode("all");
       setShowCustomSearch(false);
       setCustomPrompts("");
       await onRefresh();
@@ -500,7 +564,6 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                   onClick={() => {
                     setDrawMode((v) => !v);
                     setDraftBox(null);
-                    setOverlayMode("all");
                   }}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border cursor-pointer rounded-[2px] ${
                     drawMode
@@ -562,14 +625,24 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
 
         {workspace.photos.length > 0 && activePhoto && (
           <>
-            {/* Photo Selector & Overlay Switch */}
+            {detecting && (
+              <div className="px-4 py-2.5 bg-[#FAF9F6] border border-[#1E3A5F]/30 flex items-center gap-2 text-xs text-[#1E3A5F]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>Scanning {activePhoto.photo_id} for objects…</span>
+              </div>
+            )}
+
+            {/* Photo Selector & Remove Photo */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
                 {workspace.photos.map((p, idx) => (
                   <button
                     key={p.photo_id}
                     type="button"
-                    onClick={() => setSelectedPhotoId(p.photo_id)}
+                    onClick={() => {
+                      setSelectedPhotoId(p.photo_id);
+                      setConfirmRemovePhotoId(null);
+                    }}
                     className={`px-3 py-1.5 text-xs border transition-colors cursor-pointer rounded-[2px] ${
                       activePhoto.photo_id === p.photo_id
                         ? "bg-[#1E3A5F] text-white border-[#1E3A5F] font-medium"
@@ -580,29 +653,37 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="flex items-center gap-1.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setOverlayMode("confirmed")}
-                  className={`px-2.5 py-1 border cursor-pointer rounded-[2px] ${
-                    overlayMode === "confirmed"
-                      ? "bg-[#171A21] text-white border-[#171A21]"
-                      : "bg-white text-[#525B6B] border-[#D4D0C5]"
-                  }`}
-                >
-                  Confirmed Only
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOverlayMode("all")}
-                  className={`px-2.5 py-1 border cursor-pointer rounded-[2px] ${
-                    overlayMode === "all"
-                      ? "bg-[#171A21] text-white border-[#171A21]"
-                      : "bg-white text-[#525B6B] border-[#D4D0C5]"
-                  }`}
-                >
-                  All Detections
-                </button>
+              <div className="flex items-center gap-2 text-xs">
+                {confirmRemovePhotoId === activePhoto.photo_id ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleRemovePhoto(activePhoto.photo_id)}
+                      className="px-2.5 py-1 text-xs font-medium bg-[#991B1B] hover:bg-[#7F1D1D] text-white cursor-pointer rounded-[2px] disabled:opacity-50"
+                    >
+                      Confirm Remove
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmRemovePhotoId(null)}
+                      className="px-2 py-1 text-xs text-[#525B6B] hover:text-[#171A21] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmRemovePhotoId(activePhoto.photo_id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-[#525B6B] hover:text-[#991B1B] bg-white border border-[#D4D0C5] hover:border-[#991B1B]/40 cursor-pointer rounded-[2px] disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove Photo
+                  </button>
+                )}
               </div>
             </div>
 
@@ -627,8 +708,6 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                   <span className="font-medium text-[#1E3A5F]">
                     {drawMode
                       ? "Drag a box on the photo to mark an item"
-                      : overlayMode === "confirmed"
-                      ? "Confirmed Evidence Overlay"
                       : "Detected & Marked Items"}
                   </span>
                 </div>
@@ -644,11 +723,7 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                 >
                   <img
                     ref={annotatedImgRef}
-                    src={`${
-                      overlayMode === "confirmed"
-                        ? activePhoto.annotated_confirmed_url
-                        : activePhoto.annotated_all_url
-                    }&v=${workspace.case.source_fingerprint_sha256.slice(0, 8)}`}
+                    src={`${activePhoto.annotated_all_url}&v=${workspace.case.source_fingerprint_sha256.slice(0, 8)}`}
                     alt={`Annotated ${activePhoto.ref}`}
                     draggable={false}
                     className="w-full h-[310px] object-contain pointer-events-none"
@@ -854,7 +929,7 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                 onClick={() => onNavigate("spatial")}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white border border-[#1E3A5F] text-[#1E3A5F] hover:bg-[#1E3A5F]/5 cursor-pointer rounded-[2px]"
               >
-                View on Floorplan
+                View on Floor Plan
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             )}
@@ -966,16 +1041,50 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                         <RefLink refId={ev.ref} onInspect={onInspectRef} className="text-xs" />
                         <span>{ev.label}</span>
                       </h3>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          editingEvRef === ev.ref ? setEditingEvRef(null) : startEditEvidence(ev)
-                        }
-                        className="inline-flex items-center gap-1 text-xs text-[#525B6B] hover:text-[#1E3A5F] cursor-pointer"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        {editingEvRef === ev.ref ? "Close" : "Edit"}
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmRemoveEvRef(null);
+                            if (editingEvRef === ev.ref) setEditingEvRef(null);
+                            else startEditEvidence(ev);
+                          }}
+                          className="inline-flex items-center gap-1 text-xs text-[#525B6B] hover:text-[#1E3A5F] cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          {editingEvRef === ev.ref ? "Close" : "Edit"}
+                        </button>
+                        {confirmRemoveEvRef === ev.ref ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRemoveEvidence(ev.ref)}
+                              className="px-2 py-0.5 text-xs font-medium bg-[#991B1B] hover:bg-[#7F1D1D] text-white cursor-pointer rounded-[2px] disabled:opacity-50"
+                            >
+                              Confirm Remove
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setConfirmRemoveEvRef(null)}
+                              className="text-xs text-[#525B6B] hover:text-[#171A21] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmRemoveEvRef(ev.ref)}
+                            className="inline-flex items-center gap-1 text-xs text-[#525B6B] hover:text-[#991B1B] cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Remove
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {editingEvRef === ev.ref ? (
@@ -1050,12 +1159,12 @@ export const PlatesEvidenceView: React.FC<PlatesEvidenceViewProps> = ({
                               </span>
                             ) : (
                               <span className="font-mono text-[#171A21]">
-                                Floorplan ({posRev.plane_x.toFixed(2)}, {posRev.plane_y.toFixed(2)}
+                                Floor Plan ({posRev.plane_x.toFixed(2)}, {posRev.plane_y.toFixed(2)}
                                 {posRev.unit === "meters" ? " m" : ""})
                               </span>
                             )
                           ) : (
-                            <span>Not yet on floorplan</span>
+                            <span>Not yet on floor plan</span>
                           )}
                         </div>
                         {ev.description && (

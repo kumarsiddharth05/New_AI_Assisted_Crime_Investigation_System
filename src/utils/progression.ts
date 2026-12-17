@@ -88,7 +88,13 @@ export function computeInvestigationProgression(
 
   const noteCount = ws.notes.length;
   const pendingCandidates = ws.extraction_candidates.filter((c) => c.status === "pending").length;
-  const activeContextCount = ws.confirmed_context.filter((c) => c.status === "active").length;
+  const activeContext = ws.confirmed_context.filter((c) => c.status === "active");
+  const activeContextCount = activeContext.length;
+  const unverifiedContextCount = activeContext.filter(
+    (c) =>
+      c.verification_status !== "investigator_reviewed" &&
+      c.verification_status !== "corroborated"
+  ).length;
   const timelineCount = ws.timeline.length;
 
   const latestAnalysis = ws.analysis.latest;
@@ -142,7 +148,7 @@ export function computeInvestigationProgression(
         : undefined,
   };
 
-  // Stage 3: Floorplan
+  // Stage 3: Floor Plan
   let spatialStatus: StageStatus = "not_started";
   let spatialSummary = "Not created";
   let spatialAttention: string | undefined;
@@ -154,19 +160,19 @@ export function computeInvestigationProgression(
     spatialSummary = `${confirmedOnPlanePositions} exhibit${confirmedOnPlanePositions === 1 ? "" : "s"} mapped`;
   } else if (confirmedCalCount > 0) {
     spatialStatus = "in_progress";
-    spatialSummary = "Floorplan created · no exhibits mapped";
+    spatialSummary = "Floor plan created · no exhibits mapped";
   } else if (draftCalCount > 0) {
     spatialStatus = "attention";
-    spatialSummary = "Draft floorplan awaiting confirmation";
+    spatialSummary = "Draft floor plan awaiting confirmation";
     spatialAttention = "Draft";
   } else if (planeCount > 0) {
     spatialStatus = "in_progress";
-    spatialSummary = "Floorplan started";
+    spatialSummary = "Floor plan started";
   }
   const spatialStage: InvestigationStage = {
     id: "spatial",
     index: "03",
-    label: "Floorplan",
+    label: "Floor Plan",
     tab: "spatial",
     status: spatialStatus,
     summary: spatialSummary,
@@ -175,14 +181,23 @@ export function computeInvestigationProgression(
       photoCount === 0 ? "Add at least one scene photo first." : undefined,
   };
 
-  // Stage 4: Notes & Timeline
+  // Stage 4: Notes & Timeline (pending until flagged items AND all extracted key facts are verified)
   let chronoStatus: StageStatus = "not_started";
   let chronoSummary = "No notes yet";
   let chronoAttention: string | undefined;
-  if (pendingCandidates > 0) {
+  if (pendingCandidates > 0 && unverifiedContextCount > 0) {
+    const totalPending = pendingCandidates + unverifiedContextCount;
+    chronoStatus = "attention";
+    chronoSummary = `${noteCount} note${noteCount === 1 ? "" : "s"} · ${totalPending} to verify`;
+    chronoAttention = `${totalPending} to verify`;
+  } else if (pendingCandidates > 0) {
     chronoStatus = "attention";
     chronoSummary = `${noteCount} note${noteCount === 1 ? "" : "s"} · ${pendingCandidates} flagged`;
     chronoAttention = `${pendingCandidates} flagged`;
+  } else if (unverifiedContextCount > 0) {
+    chronoStatus = "attention";
+    chronoSummary = `${activeContextCount} fact${activeContextCount === 1 ? "" : "s"} · ${unverifiedContextCount} to verify`;
+    chronoAttention = `${unverifiedContextCount} to verify`;
   } else if (timelineCount > 0) {
     chronoStatus = "complete";
     chronoSummary = `${noteCount} note${noteCount === 1 ? "" : "s"} · ${timelineCount} event${timelineCount === 1 ? "" : "s"}`;
@@ -276,7 +291,7 @@ export function computeInvestigationProgression(
       stageLabel: "Photos & Evidence",
       title: "Add your first scene photograph",
       rationale:
-        "Upload a scene photo to identify items of interest and generate a 2D floorplan.",
+        "Upload a scene photo to identify items of interest and generate a 2D floor plan.",
       ctaLabel: "Upload Photo",
       tab: "plates",
       actionCue: "upload-photo",
@@ -330,7 +345,7 @@ export function computeInvestigationProgression(
       stageLabel: "Photos & Evidence",
       title: `Add ${unpromotedConfirmedDets} confirmed item${unpromotedConfirmedDets === 1 ? "" : "s"} to evidence`,
       rationale:
-        "Catalog confirmed detections as numbered exhibits so they can be mapped on the floorplan.",
+        "Catalog confirmed detections as numbered exhibits so they can be mapped on the floor plan.",
       ctaLabel: "Add to Evidence",
       tab: "plates",
       actionCue: null,
@@ -346,6 +361,18 @@ export function computeInvestigationProgression(
       rationale:
         "A few extracted items need a quick confirmation before joining the timeline.",
       ctaLabel: "Review Flagged Items",
+      tab: "chronology",
+      actionCue: null,
+    });
+  } else if (unverifiedContextCount > 0) {
+    actions.push({
+      id: "verify-key-facts",
+      priority: "primary",
+      stageLabel: "Notes & Timeline",
+      title: `Verify ${unverifiedContextCount} extracted key fact${unverifiedContextCount === 1 ? "" : "s"}`,
+      rationale:
+        "Confirm extracted key facts and witness statements to finalize Notes & Timeline.",
+      ctaLabel: "Verify Key Facts",
       tab: "chronology",
       actionCue: null,
     });
@@ -367,11 +394,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "define-plane",
       priority: evidenceCount > 0 ? "primary" : "secondary",
-      stageLabel: "Floorplan",
-      title: "Generate a 2D floorplan from your photo",
+      stageLabel: "Floor Plan",
+      title: "Generate a 2D floor plan from your photo",
       rationale:
         "Maps floor-level exhibits onto a top-down layout, with optional room dimensions for distances.",
-      ctaLabel: "Generate Floorplan",
+      ctaLabel: "Generate Floor Plan",
       tab: "spatial",
       actionCue: null,
     });
@@ -379,11 +406,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "calibrate-plane",
       priority: "primary",
-      stageLabel: "Floorplan",
-      title: "Finish setting up your 2D floorplan",
+      stageLabel: "Floor Plan",
+      title: "Finish setting up your 2D floor plan",
       rationale:
         "Generate or confirm the floor surface so exhibits can be positioned on the layout.",
-      ctaLabel: "Open Floorplan",
+      ctaLabel: "Open Floor Plan",
       tab: "spatial",
       actionCue: null,
     });
@@ -395,11 +422,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "place-exhibits",
       priority: "primary",
-      stageLabel: "Floorplan",
-      title: "Update floorplan with your confirmed exhibits",
+      stageLabel: "Floor Plan",
+      title: "Update floor plan with your confirmed exhibits",
       rationale:
-        "Regenerate the floorplan or adjust exhibit placements to reflect newly added evidence.",
-      ctaLabel: "Open Floorplan",
+        "Regenerate the floor plan or adjust exhibit placements to reflect newly added evidence.",
+      ctaLabel: "Open Floor Plan",
       tab: "spatial",
       actionCue: null,
     });
@@ -407,11 +434,11 @@ export function computeInvestigationProgression(
     actions.push({
       id: "measure-distance",
       priority: "secondary",
-      stageLabel: "Floorplan",
+      stageLabel: "Floor Plan",
       title: "Add room dimensions to estimate distances",
       rationale:
         "Enter the room's width and length to calculate estimated distances between exhibits.",
-      ctaLabel: "Open Floorplan",
+      ctaLabel: "Open Floor Plan",
       tab: "spatial",
       actionCue: null,
     });
@@ -446,7 +473,7 @@ export function computeInvestigationProgression(
           ? "Generate your investigation report (PDF)"
           : "Generate an updated PDF report",
       rationale:
-        "Compiles your confirmed photos, exhibits, floorplan, and timeline into a clean PDF report.",
+        "Compiles your confirmed photos, exhibits, floor plan, and timeline into a clean PDF report.",
       ctaLabel: "Open Report",
       tab: "dossier",
       actionCue: "generate-dossier",
@@ -507,16 +534,25 @@ export function computeInvestigationProgression(
 }
 
 export function summarizeHubCaseProgress(item: CaseListItem): HubCaseProgressSummary {
+  const unverifiedContext = item.unverified_context_count ?? 0;
   let completedStages = 0;
   if (item.photo_count > 0) completedStages += 1;
   if (item.evidence_count > 0 && item.unreviewed_detection_count === 0) completedStages += 1;
   if (item.confirmed_position_count >= 2 && item.measurement_count > 0) completedStages += 1;
-  if (item.timeline_count > 0 && item.pending_extraction_count === 0) completedStages += 1;
+  if (
+    item.timeline_count > 0 &&
+    item.pending_extraction_count === 0 &&
+    unverifiedContext === 0
+  ) {
+    completedStages += 1;
+  }
   if (item.analysis_count > 0 && item.analysis_is_current) completedStages += 1;
   if (item.report_count > 0) completedStages += 1;
 
   const hasPendingReview =
-    item.unreviewed_detection_count > 0 || item.pending_extraction_count > 0;
+    item.unreviewed_detection_count > 0 ||
+    item.pending_extraction_count > 0 ||
+    unverifiedContext > 0;
 
   let stageLabel = "Intake Opened";
   let nextStepHint = "Add scene photos or field notes";
@@ -530,6 +566,9 @@ export function summarizeHubCaseProgress(item: CaseListItem): HubCaseProgressSum
   } else if (item.pending_extraction_count > 0) {
     stageLabel = "Notes Review";
     nextStepHint = `${item.pending_extraction_count} flagged note item${item.pending_extraction_count === 1 ? "" : "s"} to review`;
+  } else if (unverifiedContext > 0) {
+    stageLabel = "Key Facts Verification";
+    nextStepHint = `${unverifiedContext} key fact${unverifiedContext === 1 ? "" : "s"} to verify`;
   } else if (item.report_count > 0 && item.analysis_is_current) {
     stageLabel = "Dossier Published";
     nextStepHint = `${item.report_count} PDF report${item.report_count === 1 ? "" : "s"} generated`;
@@ -549,7 +588,7 @@ export function summarizeHubCaseProgress(item: CaseListItem): HubCaseProgressSum
         ? "Add scene photos or review notes"
         : item.evidence_count === 0
           ? "Detect or mark evidence on photos"
-          : "Generate floorplan or add notes";
+          : "Generate floor plan or add notes";
   }
 
   return {

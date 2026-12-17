@@ -203,6 +203,7 @@ test("computeInvestigationProgression adapts as photos, detections, notes, spati
     attribution: "Det. M. Alvarez",
     temporal_expression: "21:15",
     status: "active",
+    verification_status: "investigator_reviewed",
     created_by: "Det. M. Alvarez",
     created_at: "2026-12-14T10:16:00.000Z",
   });
@@ -291,4 +292,65 @@ test("summarizeHubCaseProgress computes clear stage labels for Casebook Hub card
   });
   assert.equal(published.stageLabel, "Dossier Published");
   assert.equal(published.completedStages, 6);
+
+  const pendingFacts = summarizeHubCaseProgress({
+    ...base,
+    photo_count: 1,
+    note_count: 1,
+    timeline_count: 1,
+    unverified_context_count: 2,
+  });
+  assert.equal(pendingFacts.stageLabel, "Key Facts Verification");
+  assert.equal(pendingFacts.hasPendingReview, true);
+  assert.equal(pendingFacts.nextStepHint, "2 key facts to verify");
+});
+
+test("computeInvestigationProgression marks Notes & Timeline as attention until extracted key facts are verified", () => {
+  const ws = makeBlankWorkspace();
+  ws.notes.push({
+    ref: "note.N1",
+    revision: 1,
+    note_type: "observation",
+    author: "Det. M. Alvarez",
+    text: "At 21:15 witness heard glass shatter.",
+    created_at: "2026-12-14T10:12:00.000Z",
+    updated_at: "2026-12-14T10:12:00.000Z",
+    revisions: [],
+  });
+  ws.confirmed_context.push({
+    context_id: "CTX1",
+    category: "witness_statement",
+    content: "Witness heard glass shatter at 21:15",
+    source_ref: "note.N1",
+    source_excerpt: "At 21:15 witness heard glass shatter.",
+    attribution: "Det. M. Alvarez",
+    temporal_expression: "21:15",
+    status: "active",
+    verification_status: "auto_extracted",
+    created_by: "Det. M. Alvarez",
+    created_at: "2026-12-14T10:13:00.000Z",
+  });
+  ws.timeline.push({
+    ref: "timeline.T1",
+    time_label: "21:15",
+    precision: "exact",
+    sort_key: "21:15",
+    start_minutes: 1275,
+    end_minutes: null,
+    description: "Witness heard glass shatter",
+    source_ref: "note.N1",
+    attribution: "Det. M. Alvarez",
+    context_id: "CTX1",
+    is_unresolved_window: false,
+  });
+
+  const pendingProg = computeInvestigationProgression(ws);
+  assert.equal(pendingProg.stages[3].status, "attention");
+  assert.equal(pendingProg.stages[3].attentionBadge, "1 to verify");
+  assert.ok(pendingProg.recommendedActions.some((a) => a.id === "verify-key-facts"));
+
+  ws.confirmed_context[0].verification_status = "investigator_reviewed";
+  const verifiedProg = computeInvestigationProgression(ws);
+  assert.equal(verifiedProg.stages[3].status, "complete");
+  assert.equal(verifiedProg.stages[3].attentionBadge, undefined);
 });

@@ -16,12 +16,12 @@ import { NotesChronologyView } from "./components/NotesChronologyView.tsx";
 import { InvestigatorAgentView } from "./components/InvestigatorAgentView.tsx";
 import { DossierStudioView } from "./components/DossierStudioView.tsx";
 import { IntegrityModal, SourceInspectorDrawer } from "./components/SourceInspectorDrawer.tsx";
-import { AlertCircle, ArrowLeft, CheckCircle2, FileText, X } from "lucide-react";
+import { AlertCircle, ArrowLeft, CheckCircle2, X } from "lucide-react";
 
 const TABS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: "overview", label: "Overview" },
   { id: "plates", label: "Photos & Evidence" },
-  { id: "spatial", label: "Floorplan" },
+  { id: "spatial", label: "Floor Plan" },
   { id: "chronology", label: "Notes & Timeline" },
   { id: "consistency", label: "Assistant" },
   { id: "dossier", label: "Report" },
@@ -187,7 +187,15 @@ export const App: React.FC = () => {
     const flaggedContext = workspace.extraction_candidates.filter(
       (c) => c.status === "pending"
     ).length;
-    if (flaggedContext > 0) map.chronology = flaggedContext;
+    const unverifiedContext = workspace.confirmed_context.filter(
+      (c) =>
+        c.status === "active" &&
+        c.verification_status !== "investigator_reviewed" &&
+        c.verification_status !== "corroborated"
+    ).length;
+    if (flaggedContext + unverifiedContext > 0) {
+      map.chronology = flaggedContext + unverifiedContext;
+    }
     return map;
   }, [workspace]);
 
@@ -268,22 +276,9 @@ export const App: React.FC = () => {
             </nav>
           )}
 
-          {/* Right: Single Primary Action */}
+          {/* Right: Hub Case Count Only */}
           <div className="flex items-center gap-2 shrink-0">
-            {inCaseWorkspace ? (
-              <button
-                type="button"
-                onClick={() => handleNavigate("dossier")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-[2px] cursor-pointer transition-colors ${
-                  activeTab === "dossier"
-                    ? "bg-[#F5F3EE] text-[#1E3A5F] border border-[#D4D0C5]"
-                    : "bg-[#1E3A5F] hover:bg-[#162C49] text-white"
-                }`}
-              >
-                <FileText className="w-3.5 h-3.5" />
-                Export Report
-              </button>
-            ) : (
+            {!inCaseWorkspace && (
               <span className="text-[12px] text-[#525B6B] tabular-nums">
                 {cases.length === 0
                   ? "No cases yet"
@@ -375,6 +370,7 @@ export const App: React.FC = () => {
                 onInspectRef={handleInspectRef}
                 onOpenIntegrity={() => setShowIntegrityModal(true)}
                 onRefresh={refreshActiveWorkspace}
+                onCloseCase={leaveCaseToHub}
                 onError={showError}
                 onNotify={notify}
               />

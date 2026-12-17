@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import {
   ArrowRight,
   ArrowUpRight,
+  CheckCircle2,
   CheckSquare,
   Edit3,
   MessageSquare,
@@ -18,6 +19,7 @@ import { RefLink } from "./RefLink.tsx";
 interface OverviewViewProps {
   workspace: CaseWorkspacePayload;
   onRefresh: () => Promise<void>;
+  onCloseCase: () => void;
   onNavigate: (tab: WorkspaceTab, cue?: WorkspaceActionCue) => void;
   onInspectRef: (refId: string) => void;
   onOpenIntegrity: () => void;
@@ -28,6 +30,7 @@ interface OverviewViewProps {
 export const OverviewView: React.FC<OverviewViewProps> = ({
   workspace,
   onRefresh,
+  onCloseCase,
   onNavigate,
   onInspectRef,
   onOpenIntegrity,
@@ -150,6 +153,50 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     }
   };
 
+  const handleSaveAndCloseCase = async () => {
+    if (showEditCase && !editTitle.trim()) {
+      onError("Case title cannot be empty.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const payload = showEditCase
+        ? {
+            title: editTitle.trim(),
+            subtitle: editSubtitle.trim(),
+            location: editLocation.trim(),
+            status: "closed",
+            investigator: editInvestigator.trim() || c.investigator,
+            incident_window_start: editWinStart.trim() || null,
+            incident_window_end: editWinEnd.trim() || null,
+            description: editDesc.trim(),
+          }
+        : { status: "closed" };
+      await api.updateCase(c.case_id, payload);
+      setShowEditCase(false);
+      await onRefresh();
+      onNotify("Case saved and closed.");
+      onCloseCase();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to save and close case.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReopenCase = async () => {
+    setBusy(true);
+    try {
+      await api.updateCase(c.case_id, { status: "open" });
+      await onRefresh();
+      onNotify("Case reopened.");
+    } catch (err) {
+      onError(err instanceof Error ? err.message : "Failed to reopen case.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const topActions = progression.recommendedActions.slice(0, 2);
 
   return (
@@ -162,7 +209,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             <span>·</span>
             <span className="capitalize">{c.status.replace(/_/g, " ")}</span>
           </div>
-          <div className="flex items-center gap-4 text-xs">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
             <button
               type="button"
               onClick={openEditCaseForm}
@@ -179,6 +226,26 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <ShieldCheck className="w-3.5 h-3.5 text-[#2E5E4E]" />
               Activity Log
             </button>
+            {c.status === "closed" ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleReopenCase}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-white border border-[#D4D0C5] hover:border-[#1E3A5F] text-[#171A21] rounded-[2px] disabled:opacity-50 cursor-pointer"
+              >
+                Reopen Case
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleSaveAndCloseCase}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-[#1E3A5F] hover:bg-[#152B47] text-white rounded-[2px] disabled:opacity-50 cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Save &amp; Close Case
+              </button>
+            )}
           </div>
         </div>
 
@@ -224,7 +291,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <option value="closed">Closed</option>
               </select>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <input
                 type="text"
                 placeholder="Location"
@@ -241,16 +308,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               />
               <input
                 type="text"
-                placeholder="Incident start (optional)"
+                placeholder="Incident report time (optional)"
                 value={editWinStart}
                 onChange={(e) => setEditWinStart(e.target.value)}
-                className="px-3 py-2 text-xs font-mono bg-white border border-[#D4D0C5]"
-              />
-              <input
-                type="text"
-                placeholder="Incident end (optional)"
-                value={editWinEnd}
-                onChange={(e) => setEditWinEnd(e.target.value)}
                 className="px-3 py-2 text-xs font-mono bg-white border border-[#D4D0C5]"
               />
             </div>
@@ -308,9 +368,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </div>
               {(c.incident_window_start || c.incident_window_end) && (
                 <div className="py-2 flex justify-between gap-4">
-                  <dt className="text-[#525B6B]">Timeframe</dt>
+                  <dt className="text-[#525B6B]">
+                    {c.incident_window_start && c.incident_window_end
+                      ? "Timeframe"
+                      : "Incident Report Time"}
+                  </dt>
                   <dd className="font-mono text-[#171A21] text-right">
-                    {c.incident_window_start ?? "?"} – {c.incident_window_end ?? "?"}
+                    {c.incident_window_start && c.incident_window_end
+                      ? `${c.incident_window_start} – ${c.incident_window_end}`
+                      : c.incident_window_start ?? c.incident_window_end}
                   </dd>
                 </div>
               )}
@@ -511,8 +577,8 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <div>
                 <p className="text-sm font-medium text-[#171A21]">No scene photos yet</p>
                 <p className="text-xs text-[#525B6B] mt-1 max-w-sm">
-                  Upload photos of the scene to detect items, log evidence, and generate a 2D
-                  floorplan.
+                  Upload photos of the scene to detect items, log evidence, and generate a 2D floor
+                  plan.
                 </p>
               </div>
               <button
@@ -527,21 +593,21 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
 
         <div className="lg:col-span-5 space-y-6">
-          {/* Floorplan Summary */}
+          {/* Floor Plan Summary */}
           <div className="bg-white border border-[#E2DFD7] p-6 space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="font-serif text-lg font-semibold text-[#171A21]">Floorplan</h2>
+              <h2 className="font-serif text-lg font-semibold text-[#171A21]">Floor Plan</h2>
               <button
                 type="button"
                 onClick={() => onNavigate("spatial")}
                 className="text-xs text-[#1E3A5F] hover:underline cursor-pointer"
               >
-                Open Floorplan →
+                Open Floor Plan →
               </button>
             </div>
             {workspace.planes.length === 0 ? (
               <p className="text-xs text-[#525B6B] leading-relaxed">
-                No 2D floorplan generated yet.
+                No 2D floor plan generated yet.
                 {workspace.photos.length > 0
                   ? " Generate one automatically from your scene photograph."
                   : " Upload a scene photo first."}

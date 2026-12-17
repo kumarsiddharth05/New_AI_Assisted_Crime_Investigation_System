@@ -1,10 +1,8 @@
 /**
- * Module 6 — Archival Forensic Investigation Dossier PDF Renderer (pdf-lib).
- * Translates the visual intelligence of /pdf/*.png into a deterministic, zero-LLM
- * vector PDF generator with strict evidentiary separation, proportional 2D CAD-style
- * vector floorplans, side-by-side original/annotated plates, cropped exhibit profiles,
- * visual chronology diagrams, segregated 06A/06B analysis, verification ledger,
- * SHA-256 technical provenance, and guaranteed zero footer collisions.
+ * Archival Investigation Report PDF Renderer (pdf-lib).
+ * Generates a clean, legible investigation report directly from verified case records
+ * (photos, confirmed evidence, 2D floor plan & estimated distances,
+ * people involved, key facts, vertical timeline, and open follow-ups).
  */
 
 import { PDFDocument, rgb, StandardFonts, type PDFFont, type PDFImage, type PDFPage, type RGB } from "pdf-lib";
@@ -16,7 +14,7 @@ export interface ReportConfig {
   include_spatial: boolean;
   include_timeline: boolean;
   include_analysis: boolean;
-  include_limitations_and_provenance: true; // Locked mandatory
+  include_limitations_and_provenance: true;
 }
 
 export interface DossierPhotoInput {
@@ -106,6 +104,13 @@ export interface DossierContextInput {
   attribution: string;
 }
 
+export interface DossierEntityInput {
+  canonical_name: string;
+  aliases: string[];
+  role: string;
+  attributes: string[];
+}
+
 export interface DossierTimelineInput {
   ref: string;
   time_label: string;
@@ -171,6 +176,7 @@ export interface ReportRenderInput {
   evidence: DossierEvidenceInput[];
   notes: DossierNoteInput[];
   confirmed_context: DossierContextInput[];
+  entities?: DossierEntityInput[];
   timeline: DossierTimelineInput[];
   overlapping_timeline_pairs: Array<[string, string]>;
   spatial_planes: DossierSpatialPlaneInput[];
@@ -188,7 +194,7 @@ export interface ReportRenderInput {
 }
 
 // ---------------------------------------------------------------------------
-// Archival Palette & Typography Constants
+// Palette & Layout Constants
 // ---------------------------------------------------------------------------
 
 const PAGE_W = 612;
@@ -196,26 +202,23 @@ const PAGE_H = 792;
 const MARGIN_X = 44;
 const CONTENT_W = PAGE_W - MARGIN_X * 2; // 524 pt
 const TOP_START_Y = PAGE_H - 58;
-const FOOTER_GUARD_Y = 66; // Strictly prevents ANY text or box from colliding with footer
+const FOOTER_GUARD_Y = 66;
 
 const C = {
   paper: rgb(1, 1, 1),
-  surface: rgb(0.968, 0.965, 0.955),
-  surfaceAlt: rgb(0.945, 0.942, 0.93),
-  hairline: rgb(0.84, 0.83, 0.8),
-  hairlineDark: rgb(0.68, 0.67, 0.64),
-  ink: rgb(0.1, 0.12, 0.16),
+  surface: rgb(0.972, 0.969, 0.961),
+  surfaceAlt: rgb(0.95, 0.946, 0.935),
+  hairline: rgb(0.86, 0.85, 0.82),
+  hairlineDark: rgb(0.7, 0.69, 0.66),
+  ink: rgb(0.09, 0.11, 0.14),
   inkMid: rgb(0.28, 0.31, 0.36),
-  inkMuted: rgb(0.45, 0.48, 0.53),
+  inkMuted: rgb(0.45, 0.48, 0.54),
   navy: rgb(0.118, 0.227, 0.373),
-  navyTint: rgb(0.94, 0.958, 0.98),
-  crimson: rgb(0.6, 0.106, 0.106),
-  crimsonTint: rgb(0.992, 0.953, 0.953),
-  crimsonBorder: rgb(0.86, 0.68, 0.68),
+  navyTint: rgb(0.938, 0.955, 0.98),
   ochre: rgb(0.573, 0.251, 0.055),
-  ochreTint: rgb(0.992, 0.974, 0.932),
-  ochreBorder: rgb(0.87, 0.77, 0.56),
-  sage: rgb(0.086, 0.396, 0.204),
+  ochreTint: rgb(0.992, 0.974, 0.935),
+  sage: rgb(0.14, 0.38, 0.29),
+  crimson: rgb(0.6, 0.106, 0.106),
 };
 
 function safePdfText(input: string): string {
@@ -225,11 +228,6 @@ function safePdfText(input: string): string {
     .replace(/\u2013/g, "-")
     .replace(/\u2264/g, "<=")
     .replace(/\u2265/g, ">=")
-    .replace(/\u03C3/g, "sigma")
-    .replace(/\u25A0/g, "[Confirmed]")
-    .replace(/\u25B2/g, "[!]")
-    .replace(/\u25C7/g, "[Advisory]")
-    .replace(/\u25CB/g, "[Open]")
     .replace(/\u2192/g, "->")
     .replace(/[^\x20-\x7E\xA0-\xFF]/g, " ")
     .replace(/\s+/g, " ")
@@ -249,7 +247,6 @@ function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): 
     } else {
       if (cur) lines.push(cur);
       if (font.widthOfTextAtSize(word, size) > maxWidth) {
-        // Break long tokens (like SHA-256 digests) cleanly
         let chunk = "";
         for (const ch of word) {
           if (font.widthOfTextAtSize(chunk + ch, size) <= maxWidth) {
@@ -269,7 +266,58 @@ function wrapText(text: string, font: PDFFont, size: number, maxWidth: number): 
   return lines;
 }
 
-class DossierComposer {
+function formatFriendlyDate(isoOrRaw: string): string {
+  const s = String(isoOrRaw ?? "").trim();
+  if (!s) return "Date not recorded";
+  if (s.includes("T")) {
+    return `${s.slice(0, 10)} ${s.slice(11, 16)}`;
+  }
+  return s;
+}
+
+function formatNoteType(noteType: string): string {
+  switch (noteType) {
+    case "observation":
+      return "Scene Observation";
+    case "witness_statement":
+      return "Witness Statement";
+    case "scene_log":
+      return "Scene Observation";
+    case "general":
+      return "General Note";
+    default:
+      return noteType.replace(/_/g, " ");
+  }
+}
+
+function formatContextCategory(cat: string): string {
+  switch (cat) {
+    case "witness_statement":
+      return "Witness Statement";
+    case "observation":
+      return "Observation";
+    case "temporal_information":
+      return "Timing";
+    case "spatial_reference":
+      return "Location";
+    case "physical_evidence_note":
+      return "Physical Item";
+    case "access_and_entry":
+      return "Access / Entry";
+    case "uncertainty":
+      return "Open Uncertainty";
+    case "procedural_action":
+      return "Action Taken";
+    default:
+      return cat.replace(/_/g, " ");
+  }
+}
+
+function formatRoleLabel(role: string): string {
+  return role.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+class ReportComposer {
   readonly doc: PDFDocument;
   readonly serif: PDFFont;
   readonly serifBold: PDFFont;
@@ -341,9 +389,9 @@ class DossierComposer {
     });
   }
 
-  drawSectionHeader(numLabel: string, title: string, subtitle?: string): void {
+  drawSectionHeader(kicker: string, title: string, subtitle?: string): void {
     this.ensureSpace(58);
-    this.page.drawText(safePdfText(numLabel.toUpperCase()), {
+    this.page.drawText(safePdfText(kicker.toUpperCase()), {
       x: MARGIN_X,
       y: this.y,
       size: 7.5,
@@ -404,46 +452,24 @@ class DossierComposer {
     this.y -= opts?.gapAfter ?? 5;
   }
 
-  drawCalloutBox(params: {
-    kicker: string;
-    body: string;
-    bg: RGB;
-    border: RGB;
-    accent: RGB;
-  }): void {
+  drawNoteCallout(text: string): void {
     const padX = 12;
     const padY = 9;
-    const bodyLines = wrapText(params.body, this.sans, 8.3, CONTENT_W - padX * 2);
-    const boxH = padY * 2 + 12 + bodyLines.length * 11.5;
+    const bodyLines = wrapText(text, this.sans, 8.4, CONTENT_W - padX * 2);
+    const boxH = padY * 2 + bodyLines.length * 11.5;
     this.ensureSpace(boxH + 10);
-
     this.page.drawRectangle({
       x: MARGIN_X,
       y: this.y - boxH,
       width: CONTENT_W,
       height: boxH,
-      color: params.bg,
-      borderColor: params.border,
-      borderWidth: 0.75,
+      color: C.surface,
+      borderColor: C.hairlineDark,
+      borderWidth: 0.7,
     });
-
     let ty = this.y - padY - 7;
-    this.page.drawText(safePdfText(params.kicker.toUpperCase()), {
-      x: MARGIN_X + padX,
-      y: ty,
-      size: 7.4,
-      font: this.sansBold,
-      color: params.accent,
-    });
-    ty -= 12;
     for (const ln of bodyLines) {
-      this.page.drawText(ln, {
-        x: MARGIN_X + padX,
-        y: ty,
-        size: 8.3,
-        font: this.sans,
-        color: C.inkMid,
-      });
+      this.page.drawText(ln, { x: MARGIN_X + padX, y: ty, size: 8.4, font: this.sans, color: C.inkMid });
       ty -= 11.5;
     }
     this.y -= boxH + 10;
@@ -484,10 +510,9 @@ export async function renderForensicReportPdf(
   input: ReportRenderInput
 ): Promise<{ pdfBytes: Buffer; pageCount: number }> {
   const doc = await PDFDocument.create();
-  doc.setTitle(`Forensic Investigation Dossier - ${safePdfText(input.case_id)} (${safePdfText(input.report_revision_id)})`);
+  doc.setTitle(`Investigation Report - ${safePdfText(input.case_id)}`);
   doc.setAuthor(safePdfText(input.investigator));
-  doc.setSubject("Official Investigative Record - AI-Assisted Crime Scene Investigation System");
-  doc.setCreator("Investigator Application & Module 6 Reporting Engine");
+  doc.setSubject("Official Investigation Report");
 
   const fonts = {
     serif: await doc.embedFont(StandardFonts.TimesRoman),
@@ -499,31 +524,33 @@ export async function renderForensicReportPdf(
     monoBold: await doc.embedFont(StandardFonts.CourierBold),
   };
 
-  const c = new DossierComposer(doc, fonts);
+  const c = new ReportComposer(doc, fonts);
+  const entities = input.entities ?? [];
 
   // =========================================================================
-  // PAGE 1 — COVER PAGE & CASE MATTER (Inspired by r1-p1-cover.png)
+  // PAGE 1 — COVER & CASE OVERVIEW
   // =========================================================================
-  c.page.drawText("FORENSIC INVESTIGATION DOSSIER  ·  OFFICIAL CASE RECORD", {
+  c.page.drawText("INVESTIGATION REPORT", {
     x: MARGIN_X,
     y: c.y,
-    size: 7.5,
+    size: 8,
     font: c.sansBold,
     color: C.navy,
   });
-  c.page.drawText(safePdfText(`${input.report_revision_id}  ·  ${input.status.toUpperCase()}`), {
-    x: MARGIN_X + CONTENT_W - c.monoBold.widthOfTextAtSize(safePdfText(`${input.report_revision_id}  ·  ${input.status.toUpperCase()}`), 7.5),
+  const topMeta = `${input.case_id}  ·  ${input.status.replace(/_/g, " ").toUpperCase()}`;
+  c.page.drawText(safePdfText(topMeta), {
+    x: MARGIN_X + CONTENT_W - c.sansBold.widthOfTextAtSize(safePdfText(topMeta), 7.8),
     y: c.y,
-    size: 7.5,
-    font: c.monoBold,
+    size: 7.8,
+    font: c.sansBold,
     color: C.inkMuted,
   });
   c.y -= 8;
   c.drawRule(c.y, C.ink, 1.3);
-  c.y -= 22;
+  c.y -= 24;
 
-  // Split header: Left (Title + Subtitle) | Right (Tabular Case Metadata)
-  const leftW = 316;
+  // Title + Case Info Columns
+  const leftW = 320;
   const rightX = MARGIN_X + leftW + 18;
   const rightW = CONTENT_W - leftW - 18;
   const headerTopY = c.y;
@@ -534,47 +561,39 @@ export async function renderForensicReportPdf(
     c.page.drawText(tl, { x: MARGIN_X, y: ly, size: 21, font: c.serifBold, color: C.ink });
     ly -= 24;
   }
-  const subText = input.subtitle || `${input.case_type.replace(/_/g, " ")} · ${input.location || "Primary Investigation Scene"}`;
-  const subLines = wrapText(subText, c.serifItalic, 10.5, leftW);
-  for (const sl of subLines) {
+  const subText = input.subtitle || input.location || "Case Investigation File";
+  for (const sl of wrapText(subText, c.serifItalic, 10.5, leftW)) {
     c.page.drawText(sl, { x: MARGIN_X, y: ly, size: 10.5, font: c.serifItalic, color: C.inkMuted });
     ly -= 14;
   }
 
-  // Right tabular metadata
   const metaRows: Array<[string, string]> = [
-    ["Case Reference", input.case_id],
-    ["Dossier Revision", input.report_revision_id],
-    ["Prepared (UTC)", input.generated_at.replace("T", " ").slice(0, 19)],
-    ["Lead Investigator", input.investigator],
-    ["Case Status", input.status.toUpperCase()],
+    ["Case ID", input.case_id],
+    ["Report Revision", input.report_revision_id],
+    ["Prepared On", formatFriendlyDate(input.generated_at)],
+    ["Investigator", input.investigator],
+    ["Location", input.location || "Not recorded"],
   ];
   let ry = headerTopY + 4;
   for (const [k, v] of metaRows) {
-    c.page.drawText(safePdfText(k.toUpperCase()), {
-      x: rightX,
-      y: ry,
-      size: 6.8,
-      font: c.sansBold,
-      color: C.inkMuted,
-    });
-    const valStr = safePdfText(v);
-    const valW = c.mono.widthOfTextAtSize(valStr, 7.6);
+    c.page.drawText(safePdfText(k), { x: rightX, y: ry, size: 7.4, font: c.sansBold, color: C.inkMuted });
+    const valLines = wrapText(v, c.sans, 8, rightW - 72);
+    const valStr = valLines[0] ?? "";
+    const valW = c.sans.widthOfTextAtSize(valStr, 8);
     c.page.drawText(valStr, {
       x: rightX + rightW - Math.min(valW, rightW - 72),
       y: ry,
-      size: 7.6,
-      font: c.mono,
+      size: 8,
+      font: c.sans,
       color: C.ink,
     });
     ry -= 6;
     c.drawRule(ry, C.hairline, 0.5, rightX, rightW);
-    ry -= 10;
+    ry -= 11;
   }
-
   c.y = Math.min(ly, ry) - 10;
 
-  // Primary Scene Plate (Unmodified Original)
+  // Primary Scene Photograph
   if (input.config.include_photos && input.photos.length > 0) {
     const primaryPhoto = input.photos[0];
     const img = await c.embedImage(primaryPhoto.originalPngBytes);
@@ -599,318 +618,364 @@ export async function renderForensicReportPdf(
         width: dw,
         height: dh,
       });
-      c.y -= boxH + 11;
-      const cap = `Plate 01 (Unmodified Original) · ${primaryPhoto.ref} · Room: ${primaryPhoto.room} · ${primaryPhoto.width}x${primaryPhoto.height} px · SHA-256: ${primaryPhoto.sha256.slice(0, 16)}... (${primaryPhoto.integrity_ok ? "VERIFIED" : "TAMPERED"})`;
-      c.page.drawText(safePdfText(cap), {
-        x: MARGIN_X,
-        y: c.y,
-        size: 7.4,
-        font: c.mono,
-        color: C.inkMuted,
-      });
-      c.y -= 16;
+      c.y -= boxH + 12;
+      const cleanRoom = primaryPhoto.room.replace(/_/g, " ");
+      const cap = `Primary Scene Photograph · ${cleanRoom} · ${primaryPhoto.standpoint}`;
+      c.drawParagraph(cap, { font: c.serifItalic, size: 8.6, color: C.inkMuted, gapAfter: 10 });
     }
   } else {
-    c.drawCalloutBox({
-      kicker: "Photographic Record Status",
-      body: "No crime scene photographs have been ingested into this case record at the time of report generation. Photographic plates and spatial mapping sections are omitted without fabrication.",
-      bg: C.surface,
-      border: C.hairline,
-      accent: C.inkMuted,
-    });
+    c.drawNoteCallout("No scene photographs have been added to this case yet.");
   }
 
-  // Matter Under Investigation + Incident Window (2-column editorial split)
+  // Summary & Incident Window
   c.drawRule(c.y, C.hairline, 0.75);
   c.y -= 14;
-  c.page.drawText("MATTER UNDER INVESTIGATION", {
-    x: MARGIN_X,
-    y: c.y,
-    size: 7.5,
-    font: c.sansBold,
-    color: C.navy,
-  });
-  c.page.drawText("INCIDENT WINDOW & SCOPE", {
-    x: MARGIN_X + 334,
-    y: c.y,
-    size: 7.5,
-    font: c.sansBold,
-    color: C.navy,
-  });
+  c.page.drawText("CASE SUMMARY", { x: MARGIN_X, y: c.y, size: 7.5, font: c.sansBold, color: C.navy });
+  const timeHdr =
+    input.incident_window_start && input.incident_window_end
+      ? "INCIDENT TIMEFRAME"
+      : "INCIDENT REPORT TIME";
+  c.page.drawText(timeHdr, { x: MARGIN_X + 340, y: c.y, size: 7.5, font: c.sansBold, color: C.navy });
   c.y -= 13;
 
-  const descLines = wrapText(input.description, c.sans, 8.8, 314);
+  const descLines = wrapText(input.description || "No summary recorded.", c.sans, 9, 320);
   let dyL = c.y;
   for (const dl of descLines.slice(0, 6)) {
-    c.page.drawText(dl, { x: MARGIN_X, y: dyL, size: 8.8, font: c.sans, color: C.inkMid });
+    c.page.drawText(dl, { x: MARGIN_X, y: dyL, size: 9, font: c.sans, color: C.inkMid });
     dyL -= 12.5;
   }
 
   let dyR = c.y;
   const winStr =
     input.incident_window_start && input.incident_window_end
-      ? `${input.incident_window_start}  to  ${input.incident_window_end}`
-      : "Incident window not yet fully bounded";
-  const winLines = wrapText(winStr, c.mono, 8.2, CONTENT_W - 334);
-  for (const wl of winLines) {
-    c.page.drawText(wl, { x: MARGIN_X + 334, y: dyR, size: 8.2, font: c.mono, color: C.ink });
-    dyR -= 11.5;
+      ? `${input.incident_window_start} to ${input.incident_window_end}`
+      : input.incident_window_start
+        ? `${input.incident_window_start}`
+        : "Not yet established";
+  for (const wl of wrapText(winStr, c.sansBold, 8.6, CONTENT_W - 340)) {
+    c.page.drawText(wl, { x: MARGIN_X + 340, y: dyR, size: 8.6, font: c.sansBold, color: C.ink });
+    dyR -= 12;
   }
-  dyR -= 4;
-  const scopeNote = `Location: ${input.location || "Not recorded"} · Photos: ${input.photos.length} · Notes: ${input.notes.length} · Spatial Planes: ${input.spatial_planes.length}`;
-  for (const sl of wrapText(scopeNote, c.sans, 8.1, CONTENT_W - 334)) {
-    c.page.drawText(sl, { x: MARGIN_X + 334, y: dyR, size: 8.1, font: c.sans, color: C.inkMuted });
+  dyR -= 3;
+  const countsLine = `${input.photos.length} photo(s) · ${input.evidence.length} exhibit(s) · ${input.spatial_planes.length} floor plan(s)`;
+  for (const cl of wrapText(countsLine, c.sans, 8.2, CONTENT_W - 340)) {
+    c.page.drawText(cl, { x: MARGIN_X + 340, y: dyR, size: 8.2, font: c.sans, color: C.inkMuted });
     dyR -= 11.5;
   }
 
-  c.y = Math.min(dyL, dyR) - 10;
+  c.y = Math.min(dyL, dyR) - 12;
 
-  // 4 Unboxed Typographic KPI Figures (Exact r1-p1-cover.png style)
+  // 4 Key Metrics
   c.drawRule(c.y, C.hairline, 0.75);
   c.y -= 28;
   const unresolvedCount = input.open_questions.filter((q) => !q.resolved).length;
-  const witnessCount = input.confirmed_context.filter((x) => x.category === "witness_statement").length;
   const kpis: Array<{ value: string; label: string; sub: string; color: RGB }> = [
-    { value: String(input.evidence.length), label: "Confirmed Exhibits", sub: "Investigator verified", color: C.navy },
-    { value: String(witnessCount), label: "Attributed Statements", sub: "Confirmed context records", color: C.ink },
-    { value: String(input.tier_a_flags.length), label: "Deterministic Findings", sub: "Rule-based cross-checks", color: input.tier_a_flags.length > 0 ? C.crimson : C.ink },
-    { value: String(unresolvedCount), label: "Open Field Questions", sub: "Pending verification", color: unresolvedCount > 0 ? C.ochre : C.ink },
+    { value: String(input.evidence.length), label: "Confirmed Evidence", sub: "Approved exhibits", color: C.navy },
+    { value: String(entities.length), label: "People Involved", sub: "From case records", color: C.ink },
+    { value: String(input.timeline.length), label: "Timeline Events", sub: "Chronological entries", color: C.ink },
+    { value: String(unresolvedCount), label: "Open Follow-ups", sub: "Remaining items", color: unresolvedCount > 0 ? C.ochre : C.sage },
   ];
   const colW = CONTENT_W / 4;
   kpis.forEach((k, i) => {
     const kx = MARGIN_X + i * colW;
     if (i > 0) {
-      c.page.drawLine({
-        start: { x: kx - 8, y: c.y + 18 },
-        end: { x: kx - 8, y: c.y - 24 },
-        thickness: 0.6,
-        color: C.hairline,
-      });
+      c.page.drawLine({ start: { x: kx - 8, y: c.y + 18 }, end: { x: kx - 8, y: c.y - 24 }, thickness: 0.6, color: C.hairline });
     }
-    c.page.drawText(k.value, { x: kx, y: c.y, size: 23, font: c.serifBold, color: k.color });
+    c.page.drawText(k.value, { x: kx, y: c.y, size: 22, font: c.serifBold, color: k.color });
     c.page.drawText(safePdfText(k.label), { x: kx, y: c.y - 13, size: 8.2, font: c.sansBold, color: C.ink });
-    c.page.drawText(safePdfText(k.sub), { x: kx, y: c.y - 23, size: 7.3, font: c.sans, color: C.inkMuted });
+    c.page.drawText(safePdfText(k.sub), { x: kx, y: c.y - 23, size: 7.4, font: c.sans, color: C.inkMuted });
   });
   c.y -= 36;
 
-  // Boxed Evidentiary Separation Notice
-  c.drawCalloutBox({
-    kicker: "Evidentiary Separation Notice",
-    body: `This dossier strictly segregates investigator-confirmed records from machine predictions and advisory analytics. Excluded by authority firewall: ${input.excluded_counts.unreviewed_detections} unreviewed detection(s), ${input.excluded_counts.dismissed_detections} dismissed detection(s), ${input.excluded_counts.pending_extractions} pending extraction candidate(s), and ${input.excluded_counts.rejected_extractions} rejected candidate(s). Report generation performs zero additional AI inference.`,
-    bg: C.surface,
-    border: C.hairlineDark,
-    accent: C.navy,
-  });
+  c.drawNoteCallout(
+    "This report compiles only investigator-approved evidence, saved floor plans, key facts, and timeline entries recorded in the case file."
+  );
 
   // =========================================================================
-  // SECTION 02 — SCENE DOCUMENTATION PLATES (Side-by-Side Original vs Annotated)
+  // SECTION 01 — SCENE PHOTOGRAPHS & CONFIRMED EVIDENCE
   // =========================================================================
-  if (input.config.include_photos && input.photos.length > 0) {
+  if ((input.config.include_photos && input.photos.length > 0) || input.evidence.length > 0) {
     c.newPage();
     c.drawSectionHeader(
-      "Section 02 · Photographic Record",
-      "Scene Documentation Plates",
-      "Side-by-side comparison pairing unmodified original camera captures (left) with investigator-confirmed overlay reproductions (right)."
+      "Section 01 · Scene Record",
+      "Scene Photographs & Confirmed Evidence",
+      "Original scene views alongside confirmed physical items cataloged by the investigator."
     );
 
-    for (let idx = 0; idx < input.photos.length; idx++) {
-      const ph = input.photos[idx];
-      c.ensureSpace(235);
+    if (input.config.include_photos && input.photos.length > 0) {
+      for (let idx = 0; idx < input.photos.length; idx++) {
+        const ph = input.photos[idx];
+        c.ensureSpace(220);
 
-      const plateTitle = `Plate ${String(idx + 1).padStart(2, "0")} — ${ph.ref} (${ph.room})`;
-      c.page.drawText(safePdfText(plateTitle), {
+        const cleanRoom = ph.room.replace(/_/g, " ");
+        c.page.drawText(safePdfText(`Photo ${idx + 1} — ${cleanRoom}`), {
+          x: MARGIN_X,
+          y: c.y,
+          size: 11,
+          font: c.serifBold,
+          color: C.ink,
+        });
+        c.y -= 13;
+
+        const pairW = (CONTENT_W - 14) / 2;
+        const pairH = 158;
+        const origImg = await c.embedImage(ph.originalPngBytes);
+        const annImg = await c.embedImage(ph.annotatedPngBytes);
+
+        const drawPlateFrame = (img: PDFImage | null, fx: number, caption: string, accent: RGB) => {
+          c.page.drawText(safePdfText(caption.toUpperCase()), { x: fx, y: c.y, size: 7, font: c.sansBold, color: accent });
+          c.page.drawRectangle({
+            x: fx,
+            y: c.y - 6 - pairH,
+            width: pairW,
+            height: pairH,
+            color: C.surface,
+            borderColor: C.hairline,
+            borderWidth: 0.75,
+          });
+          if (img) {
+            const s = Math.min((pairW - 6) / img.width, (pairH - 6) / img.height);
+            const dw = img.width * s;
+            const dh = img.height * s;
+            c.page.drawImage(img, {
+              x: fx + (pairW - dw) / 2,
+              y: c.y - 6 - pairH + (pairH - dh) / 2,
+              width: dw,
+              height: dh,
+            });
+          }
+        };
+
+        drawPlateFrame(origImg, MARGIN_X, "Original Photograph", C.ink);
+        drawPlateFrame(annImg, MARGIN_X + pairW + 14, "Marked Confirmed Evidence", C.navy);
+        c.y -= pairH + 17;
+
+        const calloutText =
+          ph.confirmedCallouts.length > 0
+            ? `Confirmed items in photo: ${ph.confirmedCallouts.map((co) => co.label).join(", ")}`
+            : "No confirmed items marked in this photograph.";
+        c.drawParagraph(`Viewpoint: ${ph.standpoint}`, { font: c.sans, size: 8.2, color: C.inkMuted, gapAfter: 2 });
+        c.drawParagraph(calloutText, { font: c.sans, size: 8.2, color: C.inkMid, gapAfter: 14 });
+      }
+    }
+
+    if (input.evidence.length > 0) {
+      c.ensureSpace(75);
+      c.page.drawText("CONFIRMED EVIDENCE CATALOG", {
         x: MARGIN_X,
         y: c.y,
-        size: 11,
-        font: c.serifBold,
-        color: C.ink,
+        size: 7.8,
+        font: c.sansBold,
+        color: C.navy,
       });
-      const metaRight = `${ph.width}x${ph.height} px · EXIF ${ph.exif_orientation} · ${ph.integrity_ok ? "SHA-256 VERIFIED" : "INTEGRITY MISMATCH"}`;
-      c.page.drawText(safePdfText(metaRight), {
-        x: MARGIN_X + CONTENT_W - c.mono.widthOfTextAtSize(safePdfText(metaRight), 7.3),
-        y: c.y + 1,
-        size: 7.3,
-        font: c.mono,
-        color: ph.integrity_ok ? C.inkMuted : C.crimson,
-      });
-      c.y -= 13;
+      c.y -= 7;
+      c.drawRule(c.y, C.ink, 0.8);
+      c.y -= 12;
 
-      const pairW = (CONTENT_W - 14) / 2;
-      const pairH = 165;
-      const origImg = await c.embedImage(ph.originalPngBytes);
-      const annImg = await c.embedImage(ph.annotatedPngBytes);
+      for (let i = 0; i < input.evidence.length; i++) {
+        const ev = input.evidence[i];
+        const descLines = wrapText(ev.description, c.sans, 8.4, CONTENT_W - 88);
+        const cardH = Math.max(58, 34 + descLines.length * 11);
+        c.ensureSpace(cardH + 8);
 
-      const drawPlateFrame = (img: PDFImage | null, fx: number, caption: string, accent: RGB) => {
-        c.page.drawText(safePdfText(caption.toUpperCase()), {
-          x: fx,
-          y: c.y,
-          size: 7,
-          font: c.sansBold,
-          color: accent,
-        });
         c.page.drawRectangle({
-          x: fx,
-          y: c.y - 6 - pairH,
-          width: pairW,
-          height: pairH,
+          x: MARGIN_X,
+          y: c.y - cardH,
+          width: CONTENT_W,
+          height: cardH,
+          color: C.paper,
+          borderColor: C.hairline,
+          borderWidth: 0.7,
+        });
+
+        const thumbX = MARGIN_X + 8;
+        const thumbY = c.y - cardH + 7;
+        const thumbSize = cardH - 14;
+        c.page.drawRectangle({
+          x: thumbX,
+          y: thumbY,
+          width: thumbSize,
+          height: thumbSize,
           color: C.surface,
           borderColor: C.hairline,
-          borderWidth: 0.75,
+          borderWidth: 0.6,
         });
-        if (img) {
-          const s = Math.min((pairW - 6) / img.width, (pairH - 6) / img.height);
-          const dw = img.width * s;
-          const dh = img.height * s;
-          c.page.drawImage(img, {
-            x: fx + (pairW - dw) / 2,
-            y: c.y - 6 - pairH + (pairH - dh) / 2,
+
+        const cropImg = ev.cropPngBytes ? await c.embedImage(ev.cropPngBytes) : null;
+        if (cropImg) {
+          const s = Math.min((thumbSize - 4) / cropImg.width, (thumbSize - 4) / cropImg.height);
+          const dw = cropImg.width * s;
+          const dh = cropImg.height * s;
+          c.page.drawImage(cropImg, {
+            x: thumbX + (thumbSize - dw) / 2,
+            y: thumbY + (thumbSize - dh) / 2,
             width: dw,
             height: dh,
           });
+        } else {
+          c.page.drawText("ITEM", {
+            x: thumbX + thumbSize / 2 - 10,
+            y: thumbY + thumbSize / 2 - 3,
+            size: 7.2,
+            font: c.sansBold,
+            color: C.inkMuted,
+          });
         }
-      };
 
-      drawPlateFrame(origImg, MARGIN_X, "Original Record · Unmodified", C.ink);
-      drawPlateFrame(annImg, MARGIN_X + pairW + 14, "Annotated Reproduction · Confirmed Overlay Only", C.navy);
-      c.y -= pairH + 18;
+        const textX = thumbX + thumbSize + 12;
+        c.page.drawText(safePdfText(`${i + 1}. ${ev.label}`), {
+          x: textX,
+          y: c.y - 14,
+          size: 9.6,
+          font: c.sansBold,
+          color: C.ink,
+        });
+        const locLabel = ev.coordinate_label.replace(/OFF-PLANE.*/i, "Elevated / Wall");
+        const locW = c.sans.widthOfTextAtSize(safePdfText(locLabel), 7.6);
+        c.page.drawText(safePdfText(locLabel), {
+          x: MARGIN_X + CONTENT_W - 10 - Math.min(locW, 180),
+          y: c.y - 14,
+          size: 7.6,
+          font: c.sans,
+          color: C.navy,
+        });
 
-      const calloutText =
-        ph.confirmedCallouts.length > 0
-          ? `Confirmed Overlay Exhibits: ${ph.confirmedCallouts.map((co) => `${co.ref} ${co.label} @ (${Math.round(co.u)}, ${Math.round(co.v)}) px`).join("  |  ")}`
-          : "No confirmed detections linked to this plate (unreviewed/dismissed candidates strictly omitted).";
-      c.drawParagraph(`Standpoint: ${ph.standpoint} · SHA-256: ${ph.sha256}`, {
-        font: c.mono,
-        size: 7.2,
-        color: C.inkMuted,
-        gapAfter: 2,
-      });
-      c.drawParagraph(calloutText, { font: c.sans, size: 8, color: C.inkMid, gapAfter: 14 });
+        let ey = c.y - 26;
+        for (const dl of descLines) {
+          c.page.drawText(dl, { x: textX, y: ey, size: 8.4, font: c.sans, color: C.inkMid });
+          ey -= 11;
+        }
+        c.y -= cardH + 7;
+      }
     }
-
-    c.drawCalloutBox({
-      kicker: "Photographic Integrity Protocol",
-      body: "Original scene captures are stored as write-once immutable files verified by SHA-256 cryptographic digest prior to export. All bounding frames, segmentation tints, and anchor reticles are composited onto separate derivative reproductions and represent only investigator-confirmed evidence items.",
-      bg: C.surface,
-      border: C.hairline,
-      accent: C.navy,
-    });
   }
 
   // =========================================================================
-  // SECTION 03 — CALIBRATED 2D SPATIAL RECONSTRUCTION (Vector Architectural Map)
+  // SECTION 02 — 2D FLOOR PLAN & ESTIMATED DISTANCES
   // =========================================================================
   if (input.config.include_spatial && input.spatial_planes.length > 0) {
     c.newPage();
     c.drawSectionHeader(
-      "Section 03 · Planar Geometry & Measurements",
-      "Calibrated 2D Spatial Reconstruction",
-      "Orthorectified planar coordinate reconstruction with confirmed exhibit positions, uncertainty bounds, and correlated Monte Carlo pairwise distances."
+      "Section 02 · Scene Layout",
+      "2D Floor Plan & Estimated Distances",
+      "Proportional floor view showing mapped evidence locations and estimated distances."
     );
 
     for (const plane of input.spatial_planes) {
-      c.ensureSpace(275);
+      c.ensureSpace(355);
       const isMetric = plane.calibration_state === "metric_calibrated" && plane.width_m !== null && plane.length_m !== null;
       const pw = isMetric ? plane.width_m! : plane.aspect_ratio ?? 1.333;
       const pl = isMetric ? plane.length_m! : 1.0;
 
-      const planeHdr = `${plane.name} (${plane.plane_id} · ${plane.calibration_revision_id})`;
-      c.page.drawText(safePdfText(planeHdr), {
+      c.page.drawText(safePdfText(plane.name), {
         x: MARGIN_X,
         y: c.y,
         size: 11.5,
         font: c.serifBold,
         color: C.ink,
       });
-      const qualBadge = `State: ${plane.calibration_state} · Quality: ${plane.quality_state.toUpperCase()}`;
-      c.page.drawText(safePdfText(qualBadge), {
-        x: MARGIN_X + CONTENT_W - c.monoBold.widthOfTextAtSize(safePdfText(qualBadge), 7.3),
+      const dimBadge = isMetric ? `${pw.toFixed(2)} m x ${pl.toFixed(2)} m` : "Relative Scale";
+      c.page.drawText(safePdfText(dimBadge), {
+        x: MARGIN_X + CONTENT_W - c.sansBold.widthOfTextAtSize(safePdfText(dimBadge), 8),
         y: c.y + 1,
-        size: 7.3,
-        font: c.monoBold,
-        color: plane.quality_state === "checkpoint_verified" ? C.navy : C.ochre,
+        size: 8,
+        font: c.sansBold,
+        color: C.navy,
       });
       c.y -= 14;
 
-      // Vector CAD-style 2D Floorplan Box
-      const mapBoxH = 225;
+      // Full-width centered 2D Floor Plan matching SpatialMapView.tsx UI
+      const mapBoxH = 315;
       const mapBoxY = c.y - mapBoxH;
       c.page.drawRectangle({
         x: MARGIN_X,
         y: mapBoxY,
         width: CONTENT_W,
         height: mapBoxH,
-        color: C.surface,
+        color: C.paper,
         borderColor: C.hairlineDark,
         borderWidth: 0.75,
       });
 
-      const padLeft = 46;
-      const padRight = 135; // Room for architectural legend on right inside frame
-      const padTop = 26;
-      const padBottom = 34;
+      const padLeft = 48;
+      const padRight = 32;
+      const padTop = 30;
+      const padBottom = 42;
       const availW = CONTENT_W - padLeft - padRight;
       const availH = mapBoxH - padTop - padBottom;
-      const scale = Math.min(availW / pw, availH / pl);
+      const scale = Math.min(availW / Math.max(pw, 0.1), availH / Math.max(pl, 0.1));
       const drawW = pw * scale;
       const drawH = pl * scale;
       const originX = MARGIN_X + padLeft + (availW - drawW) / 2;
-      const originY = mapBoxY + padBottom + (availH - drawH) / 2; // bottom-left of plane in PDF coords
+      const originY = mapBoxY + padBottom + (availH - drawH) / 2;
 
-      // Map plane (x in [0,pw], y in [0,pl] with +Y downward per Module 3 contract) -> PDF (px, py)
       const toPdfX = (x: number) => originX + x * scale;
       const toPdfY = (y: number) => originY + (pl - y) * scale;
 
-      // Architectural plane interior
+      const gridMajor = rgb(0.875, 0.863, 0.831); // #DFDCD4
+      const gridMinor = rgb(0.937, 0.925, 0.894); // #EFECE4
+      const floorFill = rgb(0.98, 0.976, 0.965); // #FAF9F6
+
+      // Floor frame matching UI
       c.page.drawRectangle({
         x: originX,
         y: originY,
         width: drawW,
         height: drawH,
-        color: C.paper,
+        color: floorFill,
         borderColor: C.ink,
-        borderWidth: 1.1,
+        borderWidth: 1.4,
       });
 
-      // Subtle metric/relative gridlines
+      // Coordinate gridlines & meter tick labels (top and left, matching Floor Plan UI)
       const step = isMetric ? 0.5 : 0.25;
-      for (let gx = step; gx < pw - 1e-6; gx += step) {
+      for (let idx = 1; idx < (isMetric ? Math.floor(pw * 2) + 1 : 4); idx++) {
+        const gx = isMetric ? idx * 0.5 : (pw / 4) * idx;
+        if (gx <= 0.01 || gx >= pw - 0.01) continue;
         const px = toPdfX(gx);
+        const major = !isMetric || idx % 2 === 0;
         c.page.drawLine({
           start: { x: px, y: originY },
           end: { x: px, y: originY + drawH },
-          thickness: gx % 1 === 0 ? 0.5 : 0.3,
-          color: C.hairline,
+          thickness: major ? 0.7 : 0.45,
+          color: major ? gridMajor : gridMinor,
         });
+        if (isMetric && major) {
+          const tick = `${gx.toFixed(1)}m`;
+          const tw = c.mono.widthOfTextAtSize(tick, 7.2);
+          c.page.drawText(tick, {
+            x: px - tw / 2,
+            y: originY + drawH + 5,
+            size: 7.2,
+            font: c.mono,
+            color: C.inkMuted,
+          });
+        }
       }
-      for (let gy = step; gy < pl - 1e-6; gy += step) {
+      for (let idx = 1; idx < (isMetric ? Math.floor(pl * 2) + 1 : 4); idx++) {
+        const gy = isMetric ? idx * 0.5 : (pl / 4) * idx;
+        if (gy <= 0.01 || gy >= pl - 0.01) continue;
         const py = toPdfY(gy);
+        const major = !isMetric || idx % 2 === 0;
         c.page.drawLine({
           start: { x: originX, y: py },
           end: { x: originX + drawW, y: py },
-          thickness: gy % 1 === 0 ? 0.5 : 0.3,
-          color: C.hairline,
+          thickness: major ? 0.7 : 0.45,
+          color: major ? gridMajor : gridMinor,
         });
+        if (isMetric && major) {
+          const tick = `${gy.toFixed(1)}m`;
+          const tw = c.mono.widthOfTextAtSize(tick, 7.2);
+          c.page.drawText(tick, {
+            x: Math.max(MARGIN_X + 6, originX - tw - 6),
+            y: py - 2.5,
+            size: 7.2,
+            font: c.mono,
+            color: C.inkMuted,
+          });
+        }
       }
 
-      // Axis labels (+X right, +Y down)
-      c.page.drawText(isMetric ? `0.0 m -> +X (${pw.toFixed(2)} m)` : "+X (Relative)", {
-        x: originX,
-        y: originY + drawH + 6,
-        size: 6.8,
-        font: c.mono,
-        color: C.inkMuted,
-      });
-      const yLbl = isMetric ? `+Y (${pl.toFixed(2)} m)` : "+Y (Rel)";
-      const yLblW = c.mono.widthOfTextAtSize(yLbl, 6.8);
-      c.page.drawText(yLbl, {
-        x: Math.max(MARGIN_X + 6, originX - yLblW - 6),
-        y: originY + 4,
-        size: 6.8,
-        font: c.mono,
-        color: C.inkMuted,
-      });
-
-      // Draw deduplicated pairwise dashed measurement lines first (under exhibit pins)
       const seenMeasPairs = new Set<string>();
       const uniqueMeasurements = plane.measurements.filter((meas) => {
         const pairKey = [meas.label_a, meas.label_b].sort().join("|");
@@ -918,866 +983,516 @@ export async function renderForensicReportPdf(
         seenMeasPairs.add(pairKey);
         return true;
       });
+      const onPlanePositions = plane.positions.filter((pos) => !pos.off_plane_flag);
+
+      // Draw dashed measurement lines first so pills & dots layer cleanly on top
       for (const meas of uniqueMeasurements) {
-        const x1 = toPdfX(meas.ax);
-        const y1 = toPdfY(meas.ay);
-        const x2 = toPdfX(meas.bx);
-        const y2 = toPdfY(meas.by);
-        drawDashedLine(c.page, x1, y1, x2, y2, C.navy, 0.9, 4, 3);
-        const mx = (x1 + x2) / 2;
-        const my = (y1 + y2) / 2;
-        const tag = `${meas.distance_m.toFixed(2)} m`;
-        const tw = c.monoBold.widthOfTextAtSize(tag, 7.2) + 8;
-        c.page.drawRectangle({
-          x: mx - tw / 2,
-          y: my - 5,
-          width: tw,
-          height: 11,
-          color: C.paper,
-          borderColor: C.navy,
-          borderWidth: 0.5,
-        });
-        c.page.drawText(tag, {
-          x: mx - tw / 2 + 4,
-          y: my - 2.5,
-          size: 7.2,
-          font: c.monoBold,
-          color: C.navy,
-        });
+        drawDashedLine(
+          c.page,
+          toPdfX(meas.ax),
+          toPdfY(meas.ay),
+          toPdfX(meas.bx),
+          toPdfY(meas.by),
+          C.navy,
+          1.0,
+          4,
+          3
+        );
       }
 
-      // Confirmed Exhibit Markers & Non-Overlapping Labels
-      const onPlanePositions = plane.positions.filter((pos) => !pos.off_plane_flag);
-      const labelInputs = onPlanePositions.map((pos) => {
-        const px = toPdfX(pos.plane_x);
-        const py = toPdfY(pos.plane_y);
-        const shortId = pos.evidence_id.replace("evidence.", "");
-        const lbl = `${shortId} (${pos.plane_x.toFixed(2)}, ${pos.plane_y.toFixed(2)})`;
-        return {
-          id: pos.evidence_id,
-          text: lbl,
-          x: px,
-          y: py,
-          width: c.monoBold.widthOfTextAtSize(lbl, 7) + 8,
-          height: 12,
-        };
-      });
-      const laidOutLabels = computeNonOverlappingLabels(labelInputs, {
-        minX: originX - 8,
-        minY: originY + 2,
-        maxX: originX + drawW + 18,
-        maxY: originY + drawH - 2,
-      });
-      const labelById = new Map(laidOutLabels.map((l) => [l.id, l]));
+      // Collision-free placement for distance pills along measurement segments
+      const placedRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+      const dotObstacles = onPlanePositions.map((pos) => ({
+        x: toPdfX(pos.plane_x),
+        y: toPdfY(pos.plane_y),
+      }));
+      const rectsOverlap = (
+        ax: number,
+        ay: number,
+        aw: number,
+        ah: number,
+        bx: number,
+        by: number,
+        bw: number,
+        bh: number,
+        pad = 4
+      ) =>
+        ax - pad < bx + bw + pad &&
+        ax + aw + pad > bx - pad &&
+        ay - pad < by + bh + pad &&
+        ay + ah + pad > by - pad;
 
-      for (const pos of onPlanePositions) {
-        const px = toPdfX(pos.plane_x);
-        const py = toPdfY(pos.plane_y);
-        const haloR = isMetric ? Math.max(8, Math.min(22, (pos.uncertainty_radius_m ?? 0.04) * scale * 2.5)) : 8;
-        c.page.drawCircle({
-          x: px,
-          y: py,
-          size: haloR,
-          color: C.navyTint,
-          borderColor: C.navy,
-          borderWidth: 0.5,
-          opacity: 0.65,
-        });
-        c.page.drawCircle({
-          x: px,
-          y: py,
-          size: 3.8,
-          color: C.navy,
-          borderColor: C.paper,
-          borderWidth: 0.8,
-        });
-        const placed = labelById.get(pos.evidence_id);
-        if (placed) {
-          if (placed.needsLeader) {
-            c.page.drawLine({
-              start: { x: px, y: py },
-              end: { x: placed.labelX + placed.width / 2, y: placed.labelY + 4 },
-              thickness: 0.5,
-              color: C.inkMuted,
-            });
+      if (isMetric) {
+        for (const meas of uniqueMeasurements) {
+          const x1 = toPdfX(meas.ax);
+          const y1 = toPdfY(meas.ay);
+          const x2 = toPdfX(meas.bx);
+          const y2 = toPdfY(meas.by);
+          const tag = `${meas.distance_m.toFixed(2)} m`;
+          const tw = c.monoBold.widthOfTextAtSize(tag, 7.2) + 10;
+          const th = 14;
+          const dx = x2 - x1;
+          const dy = y2 - y1;
+          const len = Math.max(1, Math.hypot(dx, dy));
+          const nx = -dy / len;
+          const ny = dx / len;
+
+          const tCands = [0.5, 0.36, 0.64, 0.25, 0.75, 0.5];
+          const nOffsets = [0, 14, -14, 24, -24, 34, -34];
+          let chosenX = (x1 + x2) / 2 - tw / 2;
+          let chosenY = (y1 + y2) / 2 - th / 2;
+          let bestPenalty = Infinity;
+
+          for (const t of tCands) {
+            for (const off of nOffsets) {
+              const cx = x1 + dx * t + nx * off - tw / 2;
+              const cy = y1 + dy * t + ny * off - th / 2;
+              const clampedX = Math.max(MARGIN_X + 8, Math.min(MARGIN_X + CONTENT_W - tw - 8, cx));
+              const clampedY = Math.max(mapBoxY + padBottom - 8, Math.min(mapBoxY + mapBoxH - th - 10, cy));
+              let penalty = Math.abs(t - 0.5) * 18 + Math.abs(off) * 0.45;
+              for (const pr of placedRects) {
+                if (rectsOverlap(clampedX, clampedY, tw, th, pr.x, pr.y, pr.w, pr.h, 3)) {
+                  penalty += 140;
+                }
+              }
+              for (const dot of dotObstacles) {
+                if (
+                  dot.x >= clampedX - 11 &&
+                  dot.x <= clampedX + tw + 11 &&
+                  dot.y >= clampedY - 11 &&
+                  dot.y <= clampedY + th + 11
+                ) {
+                  penalty += 150;
+                }
+              }
+              if (penalty < bestPenalty) {
+                bestPenalty = penalty;
+                chosenX = clampedX;
+                chosenY = clampedY;
+                if (penalty < 1) break;
+              }
+            }
+            if (bestPenalty < 1) break;
           }
+
+          placedRects.push({ x: chosenX, y: chosenY, w: tw, h: th });
           c.page.drawRectangle({
-            x: placed.labelX - 2,
-            y: placed.labelY - 1,
-            width: placed.width,
-            height: 11,
+            x: chosenX,
+            y: chosenY,
+            width: tw,
+            height: th,
             color: C.paper,
-            opacity: 0.88,
+            borderColor: C.navy,
+            borderWidth: 0.7,
           });
-          c.page.drawText(safePdfText(placed.text), {
-            x: placed.labelX + 2,
-            y: placed.labelY + 2,
-            size: 7,
+          c.page.drawText(tag, {
+            x: chosenX + 5,
+            y: chosenY + 4.2,
+            size: 7.2,
             font: c.monoBold,
-            color: C.ink,
+            color: C.navy,
           });
         }
       }
 
-      // Proportional Metric Scale Bar (STRICTLY omitted on rectified_unscaled planes!)
-      if (isMetric) {
-        const barMeters = pw >= 2.0 ? 1.0 : 0.5;
-        const barPx = barMeters * scale;
-        const bx = originX;
-        const by = mapBoxY + 14;
-        c.page.drawRectangle({ x: bx, y: by, width: barPx / 2, height: 4, color: C.ink });
-        c.page.drawRectangle({
-          x: bx + barPx / 2,
-          y: by,
-          width: barPx / 2,
-          height: 4,
-          color: C.paper,
-          borderColor: C.ink,
-          borderWidth: 0.7,
-        });
-        c.page.drawText("0", { x: bx - 1, y: by - 8, size: 6.5, font: c.mono, color: C.inkMuted });
-        c.page.drawText(`${barMeters.toFixed(1)} m (Proportional Scale)`, {
-          x: bx + barPx - 6,
-          y: by - 8,
-          size: 6.5,
-          font: c.mono,
-          color: C.inkMuted,
-        });
-      } else {
-        c.page.drawText("UNSCALED RECTIFICATION — METRIC SCALE BAR OMITTED", {
-          x: originX,
-          y: mapBoxY + 12,
-          size: 6.8,
-          font: c.monoBold,
-          color: C.ochre,
+      // Draw solid crimson exhibit markers matching SpatialMapView.tsx
+      for (const pos of onPlanePositions) {
+        const px = toPdfX(pos.plane_x);
+        const py = toPdfY(pos.plane_y);
+        c.page.drawCircle({
+          x: px,
+          y: py,
+          size: 4.5,
+          color: C.crimson,
+          borderColor: C.paper,
+          borderWidth: 1.4,
         });
       }
 
-      // Right-hand Architectural Legend Panel inside frame
-      const legX = MARGIN_X + CONTENT_W - padRight + 14;
-      let legY = mapBoxY + mapBoxH - 22;
-      c.page.drawText("PLAN LEGEND", { x: legX, y: legY, size: 7.2, font: c.sansBold, color: C.navy });
-      legY -= 14;
-      c.page.drawCircle({ x: legX + 4, y: legY + 2, size: 3.5, color: C.navy });
-      c.page.drawText("Confirmed exhibit", { x: legX + 13, y: legY, size: 7.4, font: c.sans, color: C.inkMid });
-      legY -= 13;
-      c.page.drawCircle({ x: legX + 4, y: legY + 2, size: 6, color: C.navyTint, borderColor: C.navy, borderWidth: 0.5 });
-      c.page.drawText("Uncertainty halo", { x: legX + 13, y: legY, size: 7.4, font: c.sans, color: C.inkMid });
-      legY -= 13;
-      drawDashedLine(c.page, legX, legY + 2, legX + 10, legY + 2, C.navy, 0.9, 3, 2);
-      c.page.drawText("Measured distance", { x: legX + 13, y: legY, size: 7.4, font: c.sans, color: C.inkMid });
-      legY -= 20;
+      // Non-overlapping two-line callout cards across full diagram width matching UI
+      const calloutCards = onPlanePositions.map((pos) => {
+        const px = toPdfX(pos.plane_x);
+        const py = toPdfY(pos.plane_y);
+        const tag = pos.evidence_id.replace("evidence.", "");
+        const trimmedLabel =
+          pos.evidence_label.length > 26
+            ? `${pos.evidence_label.slice(0, 24)}...`
+            : pos.evidence_label;
+        const titleLine = safePdfText(`${tag} · ${trimmedLabel}`);
+        const subLine = isMetric ? `(${pos.plane_x.toFixed(2)}, ${pos.plane_y.toFixed(2)} m)` : "On floor";
+        const boxW = Math.max(
+          86,
+          Math.max(
+            c.monoBold.widthOfTextAtSize(titleLine, 7.6),
+            c.mono.widthOfTextAtSize(subLine, 6.9)
+          ) + 12
+        );
+        return { pos, px, py, titleLine, subLine, boxW, boxH: 23 };
+      });
 
-      c.page.drawText("PLANE DIAGNOSTICS", { x: legX, y: legY, size: 7.2, font: c.sansBold, color: C.navy });
-      legY -= 13;
-      const diagItems = [
-        `Checkpoints: ${plane.checkpoint_count}`,
-        `RMSE: ${plane.checkpoint_rmse !== null ? `${plane.checkpoint_rmse.toFixed(4)} ${isMetric ? "m" : "rel"}` : "None"}`,
-        `Cond(H): ${plane.condition_number !== null ? plane.condition_number.toExponential(2) : "N/A"}`,
-        `Indep. Acc.: ${plane.independent_accuracy_established ? "Yes" : "No"}`,
-      ];
-      for (const di of diagItems) {
-        c.page.drawText(safePdfText(di), { x: legX, y: legY, size: 7.1, font: c.mono, color: C.inkMid });
-        legY -= 11;
+      const placedCallouts: Array<{
+        card: (typeof calloutCards)[number];
+        bx: number;
+        by: number;
+      }> = [];
+
+      const boxMinX = MARGIN_X + 10;
+      const boxMaxX = MARGIN_X + CONTENT_W - 10;
+      const boxMinY = mapBoxY + padBottom - 4;
+      const boxMaxY = mapBoxY + mapBoxH - 12;
+
+      for (const card of calloutCards) {
+        const { px, py, boxW, boxH } = card;
+        const candidates: Array<[number, number]> = [
+          [px + 12, py - boxH / 2], // right
+          [originX - boxW - 34, py - boxH / 2], // clear of left Y-axis ticks
+          [px - boxW / 2, py + 12], // top (PDF Y up)
+          [px - boxW / 2, py - boxH - 12], // bottom
+          [px + 16, py + 12], // top-right
+          [originX - boxW - 34, py + 14], // left-up clear of ticks
+          [px + 16, py - boxH - 12], // bottom-right
+          [originX - boxW - 34, py - boxH - 14], // left-down clear of ticks
+          [px - boxW - 14, py - boxH / 2], // left fallback
+          [originX + drawW + 14, py - boxH / 2], // margin right of room
+          [originX + drawW + 14, py + 18],
+          [originX - boxW - 34, py + 24],
+        ];
+
+        let bestX = Math.max(boxMinX, Math.min(boxMaxX - boxW, candidates[0][0]));
+        let bestY = Math.max(boxMinY, Math.min(boxMaxY - boxH, candidates[0][1]));
+        let bestScore = Infinity;
+
+        for (let idx = 0; idx < candidates.length; idx++) {
+          const cx = Math.max(boxMinX, Math.min(boxMaxX - boxW, candidates[idx][0]));
+          const cy = Math.max(boxMinY, Math.min(boxMaxY - boxH, candidates[idx][1]));
+          let score = idx * 1.8;
+
+          // Keep left Y-axis metric ticks [originX - 30, originX + 2] legible
+          if (rectsOverlap(cx, cy, boxW, boxH, originX - 30, originY, 32, drawH, 2)) {
+            score += 95;
+          }
+          for (const prev of placedCallouts) {
+            if (rectsOverlap(cx, cy, boxW, boxH, prev.bx, prev.by, prev.card.boxW, prev.card.boxH, 4)) {
+              score += 200;
+            }
+          }
+          for (const pr of placedRects) {
+            if (rectsOverlap(cx, cy, boxW, boxH, pr.x, pr.y, pr.w, pr.h, 3)) {
+              score += 90;
+            }
+          }
+          for (const dot of dotObstacles) {
+            if (dot.x >= cx - 7 && dot.x <= cx + boxW + 7 && dot.y >= cy - 7 && dot.y <= cy + boxH + 7) {
+              score += 65;
+            }
+          }
+          if (score < bestScore) {
+            bestScore = score;
+            bestX = cx;
+            bestY = cy;
+            if (score < 5) break;
+          }
+        }
+
+        placedCallouts.push({ card, bx: bestX, by: bestY });
+        placedRects.push({ x: bestX, y: bestY, w: boxW, h: boxH });
+      }
+
+      for (const { card, bx, by } of placedCallouts) {
+        const cx = bx + card.boxW / 2;
+        const cy = by + card.boxH / 2;
+        if (Math.hypot(cx - card.px, cy - card.py) > 20) {
+          drawDashedLine(c.page, card.px, card.py, cx, cy, C.inkMuted, 0.75, 2, 2);
+        }
+        c.page.drawRectangle({
+          x: bx,
+          y: by,
+          width: card.boxW,
+          height: card.boxH,
+          color: C.paper,
+          borderColor: C.hairlineDark,
+          borderWidth: 0.75,
+          opacity: 0.96,
+        });
+        c.page.drawText(card.titleLine, {
+          x: bx + 6,
+          y: by + 13.5,
+          size: 7.6,
+          font: c.monoBold,
+          color: C.ink,
+        });
+        c.page.drawText(card.subLine, {
+          x: bx + 6,
+          y: by + 4.5,
+          size: 6.9,
+          font: c.mono,
+          color: C.inkMuted,
+        });
+      }
+
+      // Scale bar bottom-left + room dimensions bottom-right (matching Floor Plan UI)
+      if (isMetric) {
+        const barMeters = pw >= 2.0 ? 1.0 : 0.5;
+        const barPx = Math.min(barMeters * scale, 130);
+        const bx = MARGIN_X + 26;
+        const by = mapBoxY + 22;
+        c.page.drawLine({ start: { x: bx, y: by }, end: { x: bx + barPx, y: by }, thickness: 1.8, color: C.ink });
+        c.page.drawLine({ start: { x: bx, y: by - 3.5 }, end: { x: bx, y: by + 3.5 }, thickness: 1.2, color: C.ink });
+        c.page.drawLine({ start: { x: bx + barPx, y: by - 3.5 }, end: { x: bx + barPx, y: by + 3.5 }, thickness: 1.2, color: C.ink });
+        c.page.drawText("0 m", { x: bx - 1, y: by - 11, size: 7.2, font: c.mono, color: C.inkMuted });
+        const endLbl = `${(barPx / scale).toFixed(2)} m`;
+        c.page.drawText(endLbl, {
+          x: bx + barPx - c.mono.widthOfTextAtSize(endLbl, 7.2) / 2,
+          y: by - 11,
+          size: 7.2,
+          font: c.mono,
+          color: C.ink,
+        });
+        const dimFooter = `${pw.toFixed(2)} m x ${pl.toFixed(2)} m`;
+        c.page.drawText(dimFooter, {
+          x: MARGIN_X + CONTENT_W - 22 - c.mono.widthOfTextAtSize(dimFooter, 7.4),
+          y: by - 11,
+          size: 7.4,
+          font: c.mono,
+          color: C.inkMuted,
+        });
       }
 
       c.y = mapBoxY - 14;
 
-      // Side-by-side tables: Confirmed Exhibit Coordinates (left) | Key Physical Distances (right)
-      c.ensureSpace(110);
+      // Side-by-side readable tables: Mapped Items (left) | Estimated Distances (right)
+      c.ensureSpace(100);
       const tblW = (CONTENT_W - 16) / 2;
       const tblTopY = c.y;
 
-      // Left table: Coordinates
-      c.page.drawText("CONFIRMED EXHIBIT COORDINATES", {
-        x: MARGIN_X,
-        y: tblTopY,
-        size: 7.4,
-        font: c.sansBold,
-        color: C.navy,
-      });
+      c.page.drawText("MAPPED ITEM LOCATIONS", { x: MARGIN_X, y: tblTopY, size: 7.5, font: c.sansBold, color: C.navy });
       c.drawRule(tblTopY - 5, C.ink, 0.8, MARGIN_X, tblW);
       let ltY = tblTopY - 17;
       if (plane.positions.length === 0) {
-        c.page.drawText("No confirmed positions on this plane.", {
-          x: MARGIN_X,
-          y: ltY,
-          size: 8,
-          font: c.sans,
-          color: C.inkMuted,
-        });
+        c.page.drawText("No items mapped on this floor plan.", { x: MARGIN_X, y: ltY, size: 8, font: c.sans, color: C.inkMuted });
         ltY -= 14;
       } else {
         for (const p of plane.positions) {
           const coordText = p.off_plane_flag
-            ? `OFF-PLANE (${p.off_plane_reason ?? "elevated"})`
+            ? "Elevated / Off Floor"
             : `(${p.plane_x.toFixed(2)}, ${p.plane_y.toFixed(2)}) ${isMetric ? "m" : "rel"}`;
-          c.page.drawText(safePdfText(`${p.evidence_id}  ${p.evidence_label}`), {
-            x: MARGIN_X,
-            y: ltY,
-            size: 7.8,
-            font: c.sansBold,
-            color: C.ink,
-          });
+          c.page.drawText(safePdfText(p.evidence_label), { x: MARGIN_X, y: ltY, size: 8, font: c.sansBold, color: C.ink });
           c.page.drawText(safePdfText(coordText), {
-            x: MARGIN_X + tblW - c.mono.widthOfTextAtSize(safePdfText(coordText), 7.4),
+            x: MARGIN_X + tblW - c.sans.widthOfTextAtSize(safePdfText(coordText), 7.6),
             y: ltY,
-            size: 7.4,
-            font: c.mono,
+            size: 7.6,
+            font: c.sans,
             color: p.off_plane_flag ? C.ochre : C.navy,
           });
           ltY -= 5;
           c.drawRule(ltY, C.hairline, 0.45, MARGIN_X, tblW);
-          ltY -= 11;
+          ltY -= 12;
         }
       }
 
-      // Right table: Pairwise Distances
       const rtX = MARGIN_X + tblW + 16;
-      c.page.drawText("KEY PHYSICAL DISTANCES (95% MC CI)", {
-        x: rtX,
-        y: tblTopY,
-        size: 7.4,
-        font: c.sansBold,
-        color: C.navy,
-      });
+      c.page.drawText("ESTIMATED DISTANCES", { x: rtX, y: tblTopY, size: 7.5, font: c.sansBold, color: C.navy });
       c.drawRule(tblTopY - 5, C.ink, 0.8, rtX, tblW);
       let rtY = tblTopY - 17;
+      const evById = new Map(plane.positions.map((p) => [p.evidence_id.replace("evidence.", ""), p.evidence_label]));
       if (!isMetric) {
-        c.page.drawText("Metric distances suppressed on unscaled plane.", {
-          x: rtX,
-          y: rtY,
-          size: 8,
-          font: c.sans,
-          color: C.ochre,
-        });
+        c.page.drawText("Enter room dimensions to estimate distances.", { x: rtX, y: rtY, size: 8, font: c.sans, color: C.inkMuted });
         rtY -= 14;
-      } else if (plane.measurements.length === 0) {
-        c.page.drawText("No saved pairwise measurements.", {
-          x: rtX,
-          y: rtY,
-          size: 8,
-          font: c.sans,
-          color: C.inkMuted,
-        });
+      } else if (uniqueMeasurements.length === 0) {
+        c.page.drawText("At least two mapped items needed for distances.", { x: rtX, y: rtY, size: 8, font: c.sans, color: C.inkMuted });
         rtY -= 14;
       } else {
-        for (const m of plane.measurements) {
-          c.page.drawText(safePdfText(`${m.measurement_id}: ${m.label_a} <-> ${m.label_b}`), {
-            x: rtX,
-            y: rtY,
-            size: 7.7,
-            font: c.sansBold,
-            color: C.ink,
-          });
-          const distStr = `${m.distance_m.toFixed(3)} m`;
+        for (const m of uniqueMeasurements) {
+          const nameA = evById.get(m.label_a) ?? m.label_a;
+          const nameB = evById.get(m.label_b) ?? m.label_b;
+          c.page.drawText(safePdfText(`${nameA} <-> ${nameB}`), { x: rtX, y: rtY, size: 7.8, font: c.sansBold, color: C.ink });
+          const distStr = `${m.distance_m.toFixed(2)} m`;
           c.page.drawText(distStr, {
-            x: rtX + tblW - c.monoBold.widthOfTextAtSize(distStr, 7.6),
+            x: rtX + tblW - c.sansBold.widthOfTextAtSize(distStr, 7.8),
             y: rtY,
-            size: 7.6,
-            font: c.monoBold,
+            size: 7.8,
+            font: c.sansBold,
             color: C.navy,
           });
           rtY -= 10;
-          const ciStr =
-            m.ci_lower_m !== null && m.ci_upper_m !== null
-              ? `95% CI [${m.ci_lower_m.toFixed(3)}, ${m.ci_upper_m.toFixed(3)}] m · ${m.axis_direction} · MC n=${m.mc_samples ?? 0} (${m.reliability_state ?? "valid"})`
-              : `Axis: ${m.axis_direction} · Correlated MC not computed`;
-          c.page.drawText(safePdfText(ciStr), {
-            x: rtX,
-            y: rtY,
-            size: 7,
-            font: c.mono,
-            color: C.inkMuted,
-          });
+          c.page.drawText(safePdfText(`Direction: ${m.axis_direction}`), { x: rtX, y: rtY, size: 7.2, font: c.sans, color: C.inkMuted });
           rtY -= 5;
           c.drawRule(rtY, C.hairline, 0.45, rtX, tblW);
-          rtY -= 11;
+          rtY -= 12;
         }
       }
 
-      c.y = Math.min(ltY, rtY) - 10;
+      c.y = Math.min(ltY, rtY) - 12;
     }
-
-    c.drawCalloutBox({
-      kicker: "Calibration Qualification & Physical Validation Disclosure",
-      body: "Planar homography maps points strictly onto the calibrated 2D floor/surface plane. Correlated Monte Carlo bounds propagate control-point and selection jitter only; lens distortion, floor non-planarity, and object elevation above the plane are unmodelled. Module 3 is synthetically verified — Phase S10 Physical Mock-Scene Validation remains PENDING.",
-      bg: C.ochreTint,
-      border: C.ochreBorder,
-      accent: C.ochre,
-    });
   }
 
   // =========================================================================
-  // SECTION 04 — CONFIRMED EVIDENCE PROFILES & FIELD LOGS
+  // SECTION 03 — PEOPLE INVOLVED & KEY FACTS
   // =========================================================================
   c.newPage();
   c.drawSectionHeader(
-    "Section 04 · Physical Evidence & Field Observations",
-    "Confirmed Evidence Profiles",
-    "Investigator-confirmed exhibits with physical descriptions, photographic provenance, spatial coordinates, and immutable field note excerpts."
+    "Section 03 · People & Facts",
+    "People Involved & Key Facts",
+    "Individuals identified in case records alongside verified key facts and witness statements."
   );
 
-  if (input.evidence.length === 0) {
-    c.drawParagraph("No confirmed evidence records have been logged in this case.", {
-      color: C.inkMuted,
-      gapAfter: 12,
-    });
-  } else {
-    for (const ev of input.evidence) {
-      c.ensureSpace(96);
-      const rowTopY = c.y;
-      const thumbW = 86;
-      const thumbH = 68;
-      const textX = MARGIN_X + thumbW + 14;
-      const textW = CONTENT_W - thumbW - 14;
-
-      // Exhibit thumbnail frame
-      c.page.drawRectangle({
-        x: MARGIN_X,
-        y: rowTopY - thumbH,
-        width: thumbW,
-        height: thumbH,
-        color: C.surface,
-        borderColor: C.hairline,
-        borderWidth: 0.75,
-      });
-      if (ev.cropPngBytes) {
-        const cropImg = await c.embedImage(ev.cropPngBytes);
-        if (cropImg) {
-          const s = Math.min((thumbW - 4) / cropImg.width, (thumbH - 4) / cropImg.height);
-          const dw = cropImg.width * s;
-          const dh = cropImg.height * s;
-          c.page.drawImage(cropImg, {
-            x: MARGIN_X + (thumbW - dw) / 2,
-            y: rowTopY - thumbH + (thumbH - dh) / 2,
-            width: dw,
-            height: dh,
-          });
-        }
-      } else {
-        c.page.drawText("Manual Entry", {
-          x: MARGIN_X + 16,
-          y: rowTopY - thumbH / 2 - 2,
-          size: 7.5,
-          font: c.mono,
-          color: C.inkMuted,
-        });
-      }
-
-      // Header row
-      c.page.drawText(safePdfText(`${ev.ref} — ${ev.label}`), {
-        x: textX,
-        y: rowTopY - 9,
-        size: 11,
-        font: c.serifBold,
-        color: C.ink,
-      });
-      const authLabel =
-        ev.creation_source === "manual" ? "Manual Record · Investigator" : "Confirmed by Investigator";
-      c.page.drawText(authLabel, {
-        x: MARGIN_X + CONTENT_W - c.sansBold.widthOfTextAtSize(authLabel, 7.2),
-        y: rowTopY - 8,
-        size: 7.2,
-        font: c.sansBold,
+  if (entities.length > 0) {
+    c.page.drawText("PEOPLE INVOLVED", { x: MARGIN_X, y: c.y, size: 7.8, font: c.sansBold, color: C.navy });
+    c.y -= 7;
+    c.drawRule(c.y, C.ink, 0.8);
+    c.y -= 13;
+    for (const ent of entities) {
+      const detail = [
+        formatRoleLabel(ent.role),
+        ent.aliases.length > 0 ? `Also referred to as: ${ent.aliases.join(", ")}` : "",
+        ent.attributes.length > 0 ? ent.attributes.join("; ") : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      c.ensureSpace(26);
+      c.page.drawCircle({
+        x: MARGIN_X + 5,
+        y: c.y + 3,
+        size: 1.9,
         color: C.navy,
       });
+      c.page.drawText(safePdfText(ent.canonical_name), { x: MARGIN_X + 14, y: c.y, size: 9.2, font: c.sansBold, color: C.ink });
+      c.y -= 11;
+      if (detail) {
+        c.drawParagraph(detail, { x: MARGIN_X + 14, width: CONTENT_W - 14, font: c.sans, size: 8, color: C.inkMuted, gapAfter: 5 });
+      }
+    }
+    c.y -= 6;
+  }
 
-      const metaLine = `Source: ${ev.source_det_ref ?? "Manual cataloging"}  ·  Photos: ${ev.photo_refs.join(", ") || "None"}  ·  Position: ${ev.coordinate_label}`;
-      c.page.drawText(safePdfText(metaLine), {
-        x: textX,
-        y: rowTopY - 21,
-        size: 7.3,
-        font: c.mono,
+  if (input.config.include_notes) {
+    c.ensureSpace(40);
+    c.page.drawText("KEY FACTS & STATEMENTS", { x: MARGIN_X, y: c.y, size: 7.8, font: c.sansBold, color: C.navy });
+    c.y -= 7;
+    c.drawRule(c.y, C.ink, 0.8);
+    c.y -= 13;
+
+    if (input.confirmed_context.length === 0) {
+      c.drawParagraph("No key facts or witness statements recorded.", { color: C.inkMuted, gapAfter: 8 });
+    } else {
+      for (const ctx of input.confirmed_context) {
+        c.ensureSpace(32);
+        c.page.drawCircle({
+          x: MARGIN_X + 5,
+          y: c.y + 2.8,
+          size: 1.9,
+          color: C.navy,
+        });
+        c.page.drawText(safePdfText(`${formatContextCategory(ctx.category)} · ${ctx.attribution}`), {
+          x: MARGIN_X + 14,
+          y: c.y,
+          size: 8,
+          font: c.sansBold,
+          color: C.navy,
+        });
+        c.y -= 11;
+        c.drawParagraph(ctx.content, {
+          x: MARGIN_X + 14,
+          width: CONTENT_W - 14,
+          font: c.sans,
+          size: 8.5,
+          color: C.inkMid,
+          gapAfter: 6,
+        });
+      }
+    }
+  }
+
+  // =========================================================================
+  // SECTION 04 — TIMELINE, OPEN FOLLOW-UPS & SIGN-OFF
+  // =========================================================================
+  c.newPage();
+  c.drawSectionHeader(
+    "Section 04 · Chronology & Next Steps",
+    "Chronological Timeline & Open Follow-ups",
+    "Ordered sequence of known events alongside remaining questions and investigator sign-off."
+  );
+
+  c.page.drawText("CHRONOLOGICAL SEQUENCE", { x: MARGIN_X, y: c.y, size: 7.8, font: c.sansBold, color: C.navy });
+  c.y -= 7;
+  c.drawRule(c.y, C.ink, 0.8);
+  c.y -= 14;
+
+  if (!input.config.include_timeline || input.timeline.length === 0) {
+    c.drawParagraph("No timeline events have been recorded yet.", { color: C.inkMuted, gapAfter: 12 });
+  } else {
+    const spineX = MARGIN_X + 106;
+    for (let idx = 0; idx < input.timeline.length; idx++) {
+      const ev = input.timeline[idx];
+      const descLines = wrapText(ev.description, c.sans, 8.6, CONTENT_W - 122);
+      const itemH = Math.max(28, descLines.length * 11.5 + 16);
+      c.ensureSpace(itemH + 8);
+
+      // Left timestamp label
+      const timeColor = ev.precision === "exact" ? C.navy : C.ochre;
+      for (const tl of wrapText(ev.time_label, c.sansBold, 8.2, 94).slice(0, 2)) {
+        c.page.drawText(tl, { x: MARGIN_X, y: c.y, size: 8.2, font: c.sansBold, color: timeColor });
+      }
+      c.page.drawText(safePdfText(ev.precision === "exact" ? "Exact" : ev.precision === "interval" ? "Window" : "Approximate"), {
+        x: MARGIN_X,
+        y: c.y - 10,
+        size: 7.1,
+        font: c.sans,
         color: C.inkMuted,
       });
 
-      let ty = rowTopY - 34;
-      for (const dl of wrapText(ev.description, c.sans, 8.4, textW).slice(0, 3)) {
-        c.page.drawText(dl, { x: textX, y: ty, size: 8.4, font: c.sans, color: C.inkMid });
-        ty -= 11.2;
-      }
-      if (ev.field_note_excerpt) {
-        const allNoteLines = wrapText(`Field Note: "${ev.field_note_excerpt}"`, c.serifItalic, 8.1, textW);
-        const noteLines = allNoteLines.slice(0, 2);
-        if (allNoteLines.length > 2) {
-          noteLines[1] = `${noteLines[1].replace(/\s+\S*$/, "").replace(/[",.\s]+$/, "")}..."`;
-        }
-        for (const nl of noteLines) {
-          c.page.drawText(nl, { x: textX, y: ty - 2, size: 8.1, font: c.serifItalic, color: C.inkMuted });
-          ty -= 10.5;
-        }
-      }
-
-      c.y = Math.min(rowTopY - thumbH, ty) - 10;
-      c.drawRule(c.y, C.hairline, 0.5);
-      c.y -= 12;
-    }
-  }
-
-  // Original Scene Field Log Excerpts (Investigator Notes)
-  if (input.config.include_notes && input.notes.length > 0) {
-    c.ensureSpace(75);
-    c.page.drawText("ORIGINAL SCENE FIELD LOG EXCERPTS (VERSIONED & IMMUTABLE REVISIONS)", {
-      x: MARGIN_X,
-      y: c.y,
-      size: 7.5,
-      font: c.sansBold,
-      color: C.navy,
-    });
-    c.y -= 14;
-    for (const note of input.notes) {
-      const noteLines = wrapText(note.text, c.sans, 8.3, CONTENT_W - 18);
-      const boxH = 22 + noteLines.length * 11.2;
-      c.ensureSpace(boxH + 8);
-      c.page.drawRectangle({
-        x: MARGIN_X,
-        y: c.y - boxH,
-        width: CONTENT_W,
-        height: boxH,
-        color: C.surface,
-        borderColor: C.hairline,
-        borderWidth: 0.6,
-      });
-      const hdr = `${note.ref} (Rev ${note.revision}) · ${note.note_type.replace(/_/g, " ").toUpperCase()} · Author: ${note.author}`;
-      c.page.drawText(safePdfText(hdr), {
-        x: MARGIN_X + 9,
-        y: c.y - 12,
-        size: 7.2,
-        font: c.monoBold,
-        color: C.navy,
-      });
-      let ny = c.y - 24;
-      for (const nl of noteLines) {
-        c.page.drawText(nl, { x: MARGIN_X + 9, y: ny, size: 8.3, font: c.sans, color: C.inkMid });
-        ny -= 11.2;
-      }
-      c.y -= boxH + 7;
-    }
-  }
-
-  // =========================================================================
-  // SECTION 05 — INTEGRATED CHRONOLOGY & ATTRIBUTED WITNESS STATEMENTS
-  // =========================================================================
-  if (input.config.include_timeline) {
-    c.newPage();
-    c.drawSectionHeader(
-      "Section 05 · Temporal Reconstruction",
-      "Integrated Chronology & Attributed Witness Statements",
-      "Deterministic chronological sequence derived strictly from active confirmed context records. Uncertainties, intervals, and overlaps are preserved without fabrication."
-    );
-
-    if (input.timeline.length === 0) {
-      c.drawParagraph(
-        "No confirmed temporal records are available to reconstruct a chronology for this case.",
-        { color: C.inkMuted, gapAfter: 12 }
-      );
-    } else {
-      // Visual Horizontal Timeline Diagram
-      c.ensureSpace(100);
-      const diagH = 82;
-      const diagY = c.y - diagH;
-      c.page.drawRectangle({
-        x: MARGIN_X,
-        y: diagY,
-        width: CONTENT_W,
-        height: diagH,
-        color: C.surface,
-        borderColor: C.hairline,
-        borderWidth: 0.75,
-      });
-      const axisY = diagY + 34;
-      const axisX0 = MARGIN_X + 24;
-      const axisX1 = MARGIN_X + CONTENT_W - 24;
-      c.page.drawLine({
-        start: { x: axisX0, y: axisY },
-        end: { x: axisX1, y: axisY },
-        thickness: 1.2,
-        color: C.ink,
-      });
-
-      const timed = input.timeline.filter((t) => t.start_minutes !== null);
-      const minM = timed.length > 0 ? Math.min(...timed.map((t) => t.start_minutes!)) - 5 : 1260;
-      const maxM =
-        timed.length > 0
-          ? Math.max(...timed.map((t) => t.end_minutes ?? t.start_minutes!)) + 10
-          : 1320;
-      const spanM = Math.max(15, maxM - minM);
-      const mToX = (m: number) => axisX0 + ((m - minM) / spanM) * (axisX1 - axisX0 - 90);
-
-      // Draw overlap discrepancy highlight if any
-      if (input.overlapping_timeline_pairs.length > 0 && timed.length >= 2) {
-        const ox1 = mToX(timed[0].start_minutes!);
-        const ox2 = mToX(timed[0].end_minutes ?? timed[0].start_minutes! + 5);
-        c.page.drawRectangle({
-          x: Math.min(ox1, ox2) - 4,
-          y: axisY - 10,
-          width: Math.max(16, Math.abs(ox2 - ox1) + 8),
-          height: 20,
-          color: C.crimsonTint,
-          borderColor: C.crimson,
-          borderWidth: 0.6,
+      // Vertical spine connector + dot
+      if (idx < input.timeline.length - 1) {
+        c.page.drawLine({
+          start: { x: spineX, y: c.y + 1 },
+          end: { x: spineX, y: c.y - itemH + 4 },
+          thickness: 0.9,
+          color: C.hairlineDark,
         });
       }
-
-      // Draw timed ticks & interval bars
-      timed.forEach((ev, idx) => {
-        const sx = mToX(ev.start_minutes!);
-        const ex = ev.end_minutes !== null && ev.end_minutes > ev.start_minutes! ? mToX(ev.end_minutes) : sx;
-        if (ex > sx) {
-          c.page.drawRectangle({
-            x: sx,
-            y: axisY - 4,
-            width: Math.max(12, ex - sx),
-            height: 8,
-            color: C.navy,
-          });
-        } else {
-          c.page.drawCircle({ x: sx, y: axisY, size: 4.2, color: C.navy, borderColor: C.paper, borderWidth: 0.8 });
-        }
-        const yOff = idx % 2 === 0 ? 14 : -18;
-        const shortTime =
-          ev.time_label.match(/\d{2}:\d{2}(?:\s*[–-]\s*\d{2}:\d{2})?/)?.[0] ??
-          ev.time_label.slice(0, 14);
-        c.page.drawText(safePdfText(`${ev.ref.replace("timeline.", "")} · ${shortTime}`), {
-          x: Math.max(axisX0, Math.min(axisX1 - 110, sx - 12)),
-          y: axisY + yOff,
-          size: 6.8,
-          font: c.monoBold,
-          color: C.ink,
-        });
+      c.page.drawCircle({
+        x: spineX,
+        y: c.y + 2,
+        size: 3.4,
+        color: ev.precision === "exact" ? C.navy : C.paper,
+        borderColor: ev.precision === "exact" ? C.navy : C.ochre,
+        borderWidth: 1.1,
       });
 
-      // Unresolved / relative tail band
-      const unresolvedEvents = input.timeline.filter((t) => t.start_minutes === null);
-      if (unresolvedEvents.length > 0) {
-        const ux = axisX1 - 82;
-        c.page.drawRectangle({
-          x: ux,
-          y: axisY - 12,
-          width: 78,
-          height: 24,
-          color: C.ochreTint,
-          borderColor: C.ochre,
-          borderWidth: 0.6,
-        });
-        c.page.drawText("UNRESOLVED", {
-          x: ux + 10,
-          y: axisY + 1,
-          size: 6.6,
-          font: c.monoBold,
-          color: C.ochre,
-        });
-        c.page.drawText(`${unresolvedEvents.length} entry(s)`, {
-          x: ux + 14,
-          y: axisY - 8,
-          size: 6.5,
-          font: c.sans,
-          color: C.ochre,
-        });
+      // Right description + attribution
+      let ty = c.y + 1;
+      for (const dl of descLines) {
+        c.page.drawText(dl, { x: spineX + 14, y: ty, size: 8.6, font: c.sans, color: C.ink });
+        ty -= 11.5;
       }
-
-      c.y = diagY - 14;
-
-      // 2-Column Split: Chronological Event Sequence (left) | Attributed Witness Statements (right)
-      const colLeftW = 290;
-      const colRightX = MARGIN_X + colLeftW + 18;
-      const colRightW = CONTENT_W - colLeftW - 18;
-      const splitStartY = c.y;
-
-      c.page.drawText("CHRONOLOGICAL EVENT SEQUENCE", {
-        x: MARGIN_X,
-        y: splitStartY,
-        size: 7.4,
-        font: c.sansBold,
-        color: C.navy,
-      });
-      c.page.drawText("ATTRIBUTED WITNESS & CONTEXT RECORDS", {
-        x: colRightX,
-        y: splitStartY,
-        size: 7.4,
-        font: c.sansBold,
-        color: C.navy,
-      });
-      c.drawRule(splitStartY - 5, C.ink, 0.8, MARGIN_X, colLeftW);
-      c.drawRule(splitStartY - 5, C.ink, 0.8, colRightX, colRightW);
-
-      let seqY = splitStartY - 16;
-      for (const ev of input.timeline) {
-        const dLines = wrapText(ev.description, c.sans, 8.1, colLeftW - 14);
-        const cardH = 22 + dLines.length * 10.8;
-        if (seqY - cardH < FOOTER_GUARD_Y) break;
-        const isUnres = ev.is_unresolved_window || ev.precision === "unknown" || ev.precision === "relative";
-        c.page.drawRectangle({
-          x: MARGIN_X,
-          y: seqY - cardH,
-          width: colLeftW,
-          height: cardH,
-          color: isUnres ? C.ochreTint : C.paper,
-          borderColor: isUnres ? C.ochreBorder : C.hairline,
-          borderWidth: 0.65,
-        });
-        c.page.drawText(safePdfText(`${ev.ref}  ·  ${ev.time_label}  [${ev.precision.toUpperCase()}]`), {
-          x: MARGIN_X + 7,
-          y: seqY - 11,
-          size: 7.1,
-          font: c.monoBold,
-          color: isUnres ? C.ochre : C.navy,
-        });
-        let cy = seqY - 22;
-        for (const dl of dLines) {
-          c.page.drawText(dl, { x: MARGIN_X + 7, y: cy, size: 8.1, font: c.sans, color: C.inkMid });
-          cy -= 10.8;
-        }
-        seqY -= cardH + 7;
-      }
-
-      let witY = splitStartY - 16;
-      const contextItems = input.confirmed_context.slice(0, 8);
-      if (contextItems.length === 0) {
-        c.page.drawText("No confirmed attributed context records.", {
-          x: colRightX,
-          y: witY,
-          size: 8,
+      if (ev.attribution) {
+        c.page.drawText(safePdfText(`Source: ${ev.attribution}`), {
+          x: spineX + 14,
+          y: ty,
+          size: 7.4,
           font: c.sans,
           color: C.inkMuted,
         });
-      } else {
-        for (const ctx of contextItems) {
-          const cLines = wrapText(ctx.content, c.sans, 8, colRightW - 14);
-          const cardH = 22 + cLines.length * 10.6;
-          if (witY - cardH < FOOTER_GUARD_Y) break;
-          c.page.drawRectangle({
-            x: colRightX,
-            y: witY - cardH,
-            width: colRightW,
-            height: cardH,
-            color: C.surface,
-            borderColor: C.hairline,
-            borderWidth: 0.65,
-          });
-          c.page.drawText(safePdfText(`${ctx.attribution}  ·  ${ctx.source_ref}`), {
-            x: colRightX + 7,
-            y: witY - 11,
-            size: 7.2,
-            font: c.monoBold,
-            color: C.ink,
-          });
-          let cy = witY - 22;
-          for (const cl of cLines) {
-            c.page.drawText(cl, { x: colRightX + 7, y: cy, size: 8, font: c.sans, color: C.inkMid });
-            cy -= 10.6;
-          }
-          witY -= cardH + 7;
-        }
       }
-      c.y = Math.min(seqY, witY) - 10;
+      c.y -= itemH + 6;
     }
   }
 
-  // =========================================================================
-  // SECTION 06 — SEGREGATED CONSISTENCY REVIEW (06A Deterministic vs 06B Advisory)
-  // =========================================================================
-  if (input.config.include_analysis) {
-    c.newPage();
-    c.drawSectionHeader(
-      "Section 06 · Evidentiary Consistency & Analytical Notes",
-      "Consistency Review & Advisory Analytical Findings",
-      "Strict visual and semantic segregation between rule-based deterministic cross-checks (06A) and non-evidentiary advisory AI analytical notes (06B)."
-    );
-
-    if (!input.analysis_is_current && input.analysis_snapshot_id) {
-      c.drawCalloutBox({
-        kicker: "Historical Analysis Snapshot Notice",
-        body: `Analytical snapshot ${input.analysis_snapshot_id} predates subsequent edits to case records (is_current_state = false). Re-run analysis in the Investigator Workspace to refresh findings against current records.`,
-        bg: C.ochreTint,
-        border: C.ochreBorder,
-        accent: C.ochre,
-      });
-    }
-
-    // SECTION 06A — DETERMINISTIC CONSISTENCY FINDINGS (Crimson Tint)
-    c.ensureSpace(64);
-    c.page.drawText("SECTION 06A  ·  DETERMINISTIC CONSISTENCY FINDINGS (RULE-BASED TIER A CROSS-CHECKS)", {
-      x: MARGIN_X,
-      y: c.y,
-      size: 8.2,
-      font: c.sansBold,
-      color: C.crimson,
-    });
-    c.y -= 6;
-    c.drawRule(c.y, C.crimson, 1.0);
-    c.y -= 12;
-
-    if (input.tier_a_flags.length === 0) {
-      c.drawParagraph(
-        "No deterministic Tier A structural or temporal consistency flags were triggered against the current case records.",
-        { color: C.inkMuted, gapAfter: 12 }
-      );
-    } else {
-      for (const fl of input.tier_a_flags) {
-        const titleLines = wrapText(`${fl.flag_id} [${fl.rule}]  —  ${fl.title}`, c.sansBold, 8.5, CONTENT_W - 20);
-        const sumLines = wrapText(fl.summary, c.sans, 8.2, CONTENT_W - 20);
-        const clarLines = wrapText(`Clarification Required: ${fl.clarification_required}`, c.sans, 7.9, CONTENT_W - 20);
-        const refsStr = `Cited Refs: ${fl.evidence_refs.join(", ")}`;
-        const boxH = 22 + titleLines.length * 11 + sumLines.length * 10.8 + clarLines.length * 10.4 + 12;
-        c.ensureSpace(boxH + 8);
-
-        c.page.drawRectangle({
-          x: MARGIN_X,
-          y: c.y - boxH,
-          width: CONTENT_W,
-          height: boxH,
-          color: C.crimsonTint,
-          borderColor: C.crimsonBorder,
-          borderWidth: 0.75,
-        });
-        let fy = c.y - 12;
-        for (const tl of titleLines) {
-          c.page.drawText(tl, {
-            x: MARGIN_X + 10,
-            y: fy,
-            size: 8.5,
-            font: c.sansBold,
-            color: C.crimson,
-          });
-          fy -= 11;
-        }
-        fy -= 1;
-        for (const sl of sumLines) {
-          c.page.drawText(sl, { x: MARGIN_X + 10, y: fy, size: 8.2, font: c.sans, color: C.ink });
-          fy -= 10.8;
-        }
-        fy -= 2;
-        for (const cl of clarLines) {
-          c.page.drawText(cl, { x: MARGIN_X + 10, y: fy, size: 7.9, font: c.serifItalic, color: C.inkMid });
-          fy -= 10.4;
-        }
-        fy -= 2;
-        c.page.drawText(safePdfText(refsStr), {
-          x: MARGIN_X + 10,
-          y: fy,
-          size: 7.1,
-          font: c.mono,
-          color: C.inkMuted,
-        });
-        c.y -= boxH + 8;
-      }
-    }
-
-    // Crisp Double Hairline Divider separating 06A and 06B
-    c.ensureSpace(75);
-    c.y -= 4;
-    c.drawRule(c.y, C.ink, 0.8);
-    c.drawRule(c.y - 2.5, C.ink, 0.4);
-    c.y -= 16;
-
-    // SECTION 06B — ADVISORY AI ANALYTICAL NOTES (Ochre Tint)
-    c.page.drawText("SECTION 06B  ·  ADVISORY ANALYTICAL NOTES (NON-EVIDENTIARY · REQUIRES HUMAN REVIEW)", {
-      x: MARGIN_X,
-      y: c.y,
-      size: 8.2,
-      font: c.sansBold,
-      color: C.ochre,
-    });
-    c.y -= 6;
-    c.drawRule(c.y, C.ochre, 1.0);
-    c.y -= 12;
-
-    c.drawCalloutBox({
-      kicker: "Methodological Notice",
-      body: "Advisory analytical notes highlight candidate inconsistencies for investigator scrutiny. They are NOT forensic findings, carry zero evidentiary weight, and acknowledgement by an investigator does not establish factual truth.",
-      bg: C.ochreTint,
-      border: C.ochreBorder,
-      accent: C.ochre,
-    });
-
-    if (input.advisory_findings.length === 0) {
-      c.drawParagraph(
-        "No advisory Tier B analytical notes are recorded for this case.",
-        { color: C.inkMuted, gapAfter: 10 }
-      );
-    } else {
-      for (const adv of input.advisory_findings) {
-        const sumLines = wrapText(adv.summary, c.sans, 8.2, CONTENT_W - 20);
-        const altLines = wrapText(`Alternative / Benign Explanation: ${adv.alternative_explanation}`, c.sans, 7.9, CONTENT_W - 20);
-        const verLines = wrapText(`Human Verification Needed: ${adv.human_verification_needed}`, c.sans, 7.9, CONTENT_W - 20);
-        const boxH = 38 + (sumLines.length + altLines.length + verLines.length) * 10.6;
-        c.ensureSpace(boxH + 8);
-
-        c.page.drawRectangle({
-          x: MARGIN_X,
-          y: c.y - boxH,
-          width: CONTENT_W,
-          height: boxH,
-          color: C.ochreTint,
-          borderColor: C.ochreBorder,
-          borderWidth: 0.75,
-        });
-        c.page.drawText(safePdfText(`${adv.suggestion_id} (${adv.type})  —  ${adv.title}`), {
-          x: MARGIN_X + 10,
-          y: c.y - 12,
-          size: 8.6,
-          font: c.sansBold,
-          color: C.ochre,
-        });
-        const revTag = `Review: ${adv.review_status.toUpperCase()}`;
-        c.page.drawText(revTag, {
-          x: MARGIN_X + CONTENT_W - 10 - c.monoBold.widthOfTextAtSize(revTag, 7.1),
-          y: c.y - 12,
-          size: 7.1,
-          font: c.monoBold,
-          color: C.inkMid,
-        });
-
-        let ay = c.y - 24;
-        for (const sl of sumLines) {
-          c.page.drawText(sl, { x: MARGIN_X + 10, y: ay, size: 8.2, font: c.sans, color: C.ink });
-          ay -= 10.6;
-        }
-        for (const al of altLines) {
-          c.page.drawText(al, { x: MARGIN_X + 10, y: ay, size: 7.9, font: c.sans, color: C.inkMid });
-          ay -= 10.6;
-        }
-        for (const vl of verLines) {
-          c.page.drawText(vl, { x: MARGIN_X + 10, y: ay, size: 7.9, font: c.serifItalic, color: C.inkMid });
-          ay -= 10.6;
-        }
-        c.page.drawText(
-          safePdfText(`Cited Refs: ${adv.evidence_refs.join(", ")}  ·  Engine: ${adv.source_engine}`),
-          { x: MARGIN_X + 10, y: ay - 2, size: 7, font: c.mono, color: C.inkMuted }
-        );
-        c.y -= boxH + 8;
-      }
-    }
-  }
-
-  // =========================================================================
-  // SECTION 07 — UNRESOLVED QUESTIONS & METHODOLOGICAL LIMITATIONS (MANDATORY)
-  // =========================================================================
-  c.newPage();
-  c.drawSectionHeader(
-    "Section 07 · Open Inquiries & Limitations (Mandatory)",
-    "What Remains Unknown & Methodological Limitations",
-    "Actionable field verification checklist and explicit disclosure of technical, geometric, and evidentiary boundaries."
-  );
-
-  c.page.drawText("PRIORITY OPEN QUESTIONS & FIELD VERIFICATION LEDGER", {
-    x: MARGIN_X,
-    y: c.y,
-    size: 7.5,
-    font: c.sansBold,
-    color: C.navy,
-  });
-  c.y -= 12;
+  // Open Follow-ups
+  c.y -= 8;
+  c.ensureSpace(70);
+  c.page.drawText("OPEN FOLLOW-UPS & CHECKLIST", { x: MARGIN_X, y: c.y, size: 7.8, font: c.sansBold, color: C.navy });
+  c.y -= 7;
+  c.drawRule(c.y, C.ink, 0.8);
+  c.y -= 13;
 
   if (input.open_questions.length === 0) {
-    c.drawParagraph("No open investigative questions recorded.", { color: C.inkMuted, gapAfter: 10 });
+    c.drawParagraph("No open follow-up items recorded.", { color: C.inkMuted, gapAfter: 12 });
   } else {
     for (const uq of input.open_questions) {
-      const gapLines = wrapText(`Current Gap: ${uq.current_gap}`, c.sans, 8, CONTENT_W - 142);
-      const stepLines = wrapText(`Recommended Step: ${uq.recommended_step}`, c.sans, 8, CONTENT_W - 142);
-      const rowH = Math.max(52, 24 + (gapLines.length + stepLines.length) * 10.5);
+      const gapLines = wrapText(uq.current_gap, c.sans, 8.2, CONTENT_W - 110);
+      const stepLines = wrapText(`Next step: ${uq.recommended_step}`, c.sans, 8, CONTENT_W - 110);
+      const rowH = Math.max(44, 20 + (gapLines.length + stepLines.length) * 10.8);
       c.ensureSpace(rowH + 8);
 
       c.page.drawRectangle({
@@ -1785,222 +1500,38 @@ export async function renderForensicReportPdf(
         y: c.y - rowH,
         width: CONTENT_W,
         height: rowH,
-        color: C.paper,
-        borderColor: C.hairline,
-        borderWidth: 0.7,
-      });
-
-      // Right-hand printable verification ledger box
-      const ledX = MARGIN_X + CONTENT_W - 128;
-      c.page.drawRectangle({
-        x: ledX,
-        y: c.y - rowH,
-        width: 128,
-        height: rowH,
         color: C.surface,
         borderColor: C.hairline,
         borderWidth: 0.7,
       });
-      c.page.drawText(uq.resolved ? "[X] COMPLETED" : "[  ] FOLLOW-UP OPEN", {
-        x: ledX + 9,
+
+      const statusLabel = uq.resolved ? "RESOLVED" : "OPEN";
+      c.page.drawText(statusLabel, {
+        x: MARGIN_X + CONTENT_W - 76,
         y: c.y - 14,
-        size: 7.2,
-        font: c.monoBold,
+        size: 7.5,
+        font: c.sansBold,
         color: uq.resolved ? C.sage : C.ochre,
       });
-      c.page.drawText(`Date: ${safePdfText(uq.resolved_date ?? "____-__-__")}`, {
-        x: ledX + 9,
-        y: c.y - 28,
-        size: 7.1,
-        font: c.mono,
-        color: C.inkMuted,
-      });
-      c.page.drawText(`Initials: ${safePdfText(uq.resolved_initials ?? "______")}`, {
-        x: ledX + 9,
-        y: c.y - 40,
-        size: 7.1,
-        font: c.mono,
-        color: C.inkMuted,
-      });
 
-      c.page.drawText(safePdfText(`${uq.question_id}  —  ${uq.title}`), {
-        x: MARGIN_X + 10,
-        y: c.y - 13,
-        size: 8.6,
-        font: c.sansBold,
-        color: C.ink,
-      });
-      let qy = c.y - 25;
+      c.page.drawText(safePdfText(uq.title), { x: MARGIN_X + 10, y: c.y - 14, size: 8.8, font: c.sansBold, color: C.ink });
+      let qy = c.y - 26;
       for (const gl of gapLines) {
-        c.page.drawText(gl, { x: MARGIN_X + 10, y: qy, size: 8, font: c.sans, color: C.inkMid });
-        qy -= 10.5;
+        c.page.drawText(gl, { x: MARGIN_X + 10, y: qy, size: 8.2, font: c.sans, color: C.inkMid });
+        qy -= 10.8;
       }
       for (const sl of stepLines) {
         c.page.drawText(sl, { x: MARGIN_X + 10, y: qy, size: 8, font: c.serifItalic, color: C.navy });
-        qy -= 10.5;
+        qy -= 10.8;
       }
       c.y -= rowH + 7;
     }
   }
 
-  // 2x2 Grid of Methodological Limitations
-  c.y -= 8;
-  c.ensureSpace(160);
-  c.page.drawText("METHODOLOGICAL LIMITATIONS & SYSTEM BOUNDARIES", {
-    x: MARGIN_X,
-    y: c.y,
-    size: 7.5,
-    font: c.sansBold,
-    color: C.navy,
-  });
-  c.y -= 12;
-
-  const limitations: Array<{ id: string; title: string; text: string }> = [
-    {
-      id: "L-01",
-      title: "Planar Homography & Physical Validation",
-      text: "Spatial reconstruction assumes objects rest strictly on the calibrated 2D plane. Lens distortion, surface unevenness, and elevation are unmodelled. Phase S10 physical mock-scene tape-measure validation remains PENDING.",
-    },
-    {
-      id: "L-02",
-      title: "Visual Detection Is Not Laboratory Analysis",
-      text: "Computer vision candidates (SAM 3 / legacy YOLO) cannot confirm chemical composition, DNA, or biological origin (e.g. suspected bloodstains require serology). Unreviewed and dismissed candidates are strictly excluded.",
-    },
-    {
-      id: "L-03",
-      title: "Advisory Analytics Carry Zero Proof Weight",
-      text: "Deterministic Tier A rules flag structural gaps; Tier B semantic notes are purely advisory review aids. The system performs no guilt attribution, suspect profiling, or autonomous forensic conclusions.",
-    },
-    {
-      id: "L-04",
-      title: "Deterministic Timeline Boundaries",
-      text: "Chronology reflects only active confirmed context records. Missing dates, imprecise intervals, and unverified clock offsets are preserved explicitly rather than interpolated.",
-    },
-  ];
-
-  const limW = (CONTENT_W - 12) / 2;
-  const limH = 68;
-  for (let row = 0; row < 2; row++) {
-    c.ensureSpace(limH + 10);
-    for (let col = 0; col < 2; col++) {
-      const lim = limitations[row * 2 + col];
-      const lx = MARGIN_X + col * (limW + 12);
-      c.page.drawRectangle({
-        x: lx,
-        y: c.y - limH,
-        width: limW,
-        height: limH,
-        color: C.surface,
-        borderColor: C.hairline,
-        borderWidth: 0.65,
-      });
-      c.page.drawText(safePdfText(`${lim.id} · ${lim.title}`), {
-        x: lx + 9,
-        y: c.y - 13,
-        size: 8.1,
-        font: c.sansBold,
-        color: C.ink,
-      });
-      let ly2 = c.y - 24;
-      for (const line of wrapText(lim.text, c.sans, 7.6, limW - 18).slice(0, 4)) {
-        c.page.drawText(line, { x: lx + 9, y: ly2, size: 7.6, font: c.sans, color: C.inkMid });
-        ly2 -= 9.8;
-      }
-    }
-    c.y -= limH + 9;
-  }
-
-  // =========================================================================
-  // APPENDIX A1 — TECHNICAL PROVENANCE & MEDIA INTEGRITY REGISTER
-  // =========================================================================
-  c.newPage();
-  c.drawSectionHeader(
-    "Appendix A1 · Technical Provenance & Chain of Integrity",
-    "Media Integrity Register & Software Provenance",
-    "Cryptographic digests, spatial calibration parameters, and immutable dossier snapshot fingerprints."
-  );
-
-  // Table 1: Original Media Integrity Register
-  c.page.drawText("ORIGINAL MEDIA INTEGRITY REGISTER (IMMUTABLE PHOTOGRAPHS)", {
-    x: MARGIN_X,
-    y: c.y,
-    size: 7.5,
-    font: c.sansBold,
-    color: C.navy,
-  });
-  c.y -= 7;
-  c.drawRule(c.y, C.ink, 0.8);
-  c.y -= 13;
-
-  if (input.photos.length === 0) {
-    c.drawParagraph("No photographs registered in this case.", { color: C.inkMuted, gapAfter: 12 });
-  } else {
-    for (const ph of input.photos) {
-      c.ensureSpace(28);
-      c.page.drawText(safePdfText(`${ph.ref} (${ph.room}) · ${ph.width}x${ph.height} · EXIF ${ph.exif_orientation}`), {
-        x: MARGIN_X,
-        y: c.y,
-        size: 8,
-        font: c.sansBold,
-        color: C.ink,
-      });
-      const st = ph.integrity_ok ? "SHA-256 VERIFIED" : "INTEGRITY FAILURE";
-      c.page.drawText(st, {
-        x: MARGIN_X + CONTENT_W - c.monoBold.widthOfTextAtSize(st, 7.2),
-        y: c.y,
-        size: 7.2,
-        font: c.monoBold,
-        color: ph.integrity_ok ? C.sage : C.crimson,
-      });
-      c.y -= 11;
-      c.page.drawText(safePdfText(`SHA-256: ${ph.sha256}`), {
-        x: MARGIN_X,
-        y: c.y,
-        size: 7.1,
-        font: c.mono,
-        color: C.inkMuted,
-      });
-      c.y -= 6;
-      c.drawRule(c.y, C.hairline, 0.45);
-      c.y -= 11;
-    }
-  }
-
-  // Table 2: Software & Analytical Provenance
-  c.y -= 8;
-  c.ensureSpace(115);
-  c.page.drawText("SOFTWARE & ARCHIVAL SNAPSHOT PROVENANCE", {
-    x: MARGIN_X,
-    y: c.y,
-    size: 7.5,
-    font: c.sansBold,
-    color: C.navy,
-  });
-  c.y -= 7;
-  c.drawRule(c.y, C.ink, 0.8);
-  c.y -= 14;
-
-  const provRows: Array<[string, string]> = [
-    ["Dossier Revision ID", input.report_revision_id],
-    ["Source State Fingerprint (SHA-256)", input.source_fingerprint_sha256],
-    ["Generation Timestamp (UTC)", input.generated_at],
-    ["Authority Firewall", "Strictly enforced (unreviewed/dismissed/pending/rejected excluded)"],
-    ["Report Generation AI Inference", "ZERO (strictly read-only deterministic document assembly)"],
-    ["Spatial Validation Status", "Synthetic pinhole verified; Phase S10 physical mock-scene validation PENDING"],
-  ];
-  for (const [k, v] of provRows) {
-    c.ensureSpace(18);
-    c.page.drawText(safePdfText(k), { x: MARGIN_X, y: c.y, size: 7.8, font: c.sansBold, color: C.inkMid });
-    c.page.drawText(safePdfText(v), { x: MARGIN_X + 185, y: c.y, size: 7.3, font: c.mono, color: C.ink });
-    c.y -= 6;
-    c.drawRule(c.y, C.hairline, 0.45);
-    c.y -= 11;
-  }
-
-  // Archival Certification Signature Block
-  c.y -= 12;
-  c.ensureSpace(74);
-  const sigH = 66;
+  // Investigator Sign-off Box
+  c.y -= 10;
+  c.ensureSpace(64);
+  const sigH = 56;
   c.page.drawRectangle({
     x: MARGIN_X,
     y: c.y - sigH,
@@ -2010,72 +1541,51 @@ export async function renderForensicReportPdf(
     borderColor: C.hairlineDark,
     borderWidth: 0.75,
   });
-  c.page.drawText("INVESTIGATOR REVIEW & ARCHIVAL CERTIFICATION", {
-    x: MARGIN_X + 12,
-    y: c.y - 14,
-    size: 7.4,
-    font: c.sansBold,
-    color: C.navy,
-  });
-  c.page.drawText(
-    "This dossier is an immutable revision snapshot. Independent human verification is required before evidentiary filing.",
-    { x: MARGIN_X + 12, y: c.y - 26, size: 7.9, font: c.serifItalic, color: C.inkMid }
-  );
+  c.page.drawText("INVESTIGATOR SIGN-OFF", { x: MARGIN_X + 12, y: c.y - 15, size: 7.5, font: c.sansBold, color: C.navy });
   c.page.drawText(`Lead Investigator: ${safePdfText(input.investigator)}`, {
     x: MARGIN_X + 12,
-    y: c.y - 44,
-    size: 8,
+    y: c.y - 36,
+    size: 8.4,
     font: c.sansBold,
     color: C.ink,
   });
-  c.page.drawText("Signature: ___________________________    Date: _______________", {
-    x: MARGIN_X + 210,
-    y: c.y - 44,
-    size: 8,
-    font: c.mono,
+  c.page.drawText("Signature: _______________________   Date: _____________", {
+    x: MARGIN_X + 225,
+    y: c.y - 36,
+    size: 8.2,
+    font: c.sans,
     color: C.inkMuted,
   });
 
   // =========================================================================
-  // TWO-PASS RUNNING HEADERS & FOOTERS (GUARANTEED ZERO COLLISION)
+  // RUNNING HEADERS & FOOTERS
   // =========================================================================
   const totalPages = c.pages.length;
   c.pages.forEach((p, idx) => {
     const pageNum = idx + 1;
     if (pageNum > 1) {
-      const hdrLeft = `CASE ${safePdfText(input.case_id)}  ·  ${safePdfText(input.title).slice(0, 56)}`;
+      const hdrLeft = `${safePdfText(input.case_id)}  ·  ${safePdfText(input.title).slice(0, 56)}`;
       const hdrRight = `${safePdfText(input.report_revision_id)}`;
-      p.drawText(hdrLeft, { x: MARGIN_X, y: PAGE_H - 28, size: 7.2, font: c.sans, color: C.inkMuted });
+      p.drawText(hdrLeft, { x: MARGIN_X, y: PAGE_H - 28, size: 7.4, font: c.sans, color: C.inkMuted });
       p.drawText(hdrRight, {
-        x: MARGIN_X + CONTENT_W - c.mono.widthOfTextAtSize(hdrRight, 7.2),
+        x: MARGIN_X + CONTENT_W - c.sans.widthOfTextAtSize(hdrRight, 7.4),
         y: PAGE_H - 28,
-        size: 7.2,
-        font: c.mono,
+        size: 7.4,
+        font: c.sans,
         color: C.inkMuted,
       });
-      p.drawLine({
-        start: { x: MARGIN_X, y: PAGE_H - 34 },
-        end: { x: MARGIN_X + CONTENT_W, y: PAGE_H - 34 },
-        thickness: 0.5,
-        color: C.hairline,
-      });
+      p.drawLine({ start: { x: MARGIN_X, y: PAGE_H - 34 }, end: { x: MARGIN_X + CONTENT_W, y: PAGE_H - 34 }, thickness: 0.5, color: C.hairline });
     }
 
-    // Footer strictly positioned at y = 30 (well below FOOTER_GUARD_Y = 66)
-    p.drawLine({
-      start: { x: MARGIN_X, y: 44 },
-      end: { x: MARGIN_X + CONTENT_W, y: 44 },
-      thickness: 0.5,
-      color: C.hairline,
-    });
-    const footerLeft = `Official Investigative Record  ·  Case ${safePdfText(input.case_id)}  ·  ${safePdfText(input.report_revision_id)}`;
+    p.drawLine({ start: { x: MARGIN_X, y: 44 }, end: { x: MARGIN_X + CONTENT_W, y: 44 }, thickness: 0.5, color: C.hairline });
+    const footerLeft = `Investigation Report  ·  ${safePdfText(input.case_id)}`;
     const footerRight = `Page ${pageNum} of ${totalPages}`;
-    p.drawText(footerLeft, { x: MARGIN_X, y: 31, size: 7.2, font: c.sans, color: C.inkMuted });
+    p.drawText(footerLeft, { x: MARGIN_X, y: 31, size: 7.4, font: c.sans, color: C.inkMuted });
     p.drawText(footerRight, {
-      x: MARGIN_X + CONTENT_W - c.mono.widthOfTextAtSize(footerRight, 7.4),
+      x: MARGIN_X + CONTENT_W - c.sans.widthOfTextAtSize(footerRight, 7.4),
       y: 31,
       size: 7.4,
-      font: c.mono,
+      font: c.sans,
       color: C.inkMuted,
     });
   });
